@@ -1,0 +1,79 @@
+{
+  "agy-turbo-context": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/session_context.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "agy-turbo-safety": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/safety_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "agy-turbo-read-vision": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/read_expander.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/read_expander.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/outline_injector.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "agy-turbo-gate": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./hooks/syntax_gate.py",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/syntax_gate.py",
+        "timeout": 8
+      }
+    ]
+  }
+}

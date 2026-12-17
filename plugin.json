@@ -1,0 +1,18 @@
+{
+  "name": "agy-turbo",
+  "displayName": "AGY Turbo",
+  "version": "1.1.0",
+  "author": {
+    "name": "Dmatut7",
+    "url": "https://github.com/Dmatut7"
+  },
+  "homepage": "https://github.com/Dmatut7/agy-turbo",
+  "repository": "https://github.com/Dmatut7/agy-turbo",
+  "description": "Zero-dependency performance and reliability plugin for Google Antigravity: parallel batch search/exec/edit with line-range anchor patching & inline verifyCmd, wide-vision deduplicated file reading, instant syntax gating, and 0-token anti-premature-stop protection.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Search across the repo in one parallel batch and map all public APIs before editing",
+    "Refactor these functions using line-range batch_edit with verifyCmd to lint and test in one turn",
+    "Audit recent changes across modified modules and fix any edge cases end-to-end"
+  ]
+}

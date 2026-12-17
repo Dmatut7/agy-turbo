@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "agy-turbo": {
+      "command": "python3",
+      "args": [
+        "${PLUGIN_ROOT}/mcp/agy_batch_mcp.py"
+      ],
+      "tools": {
+        "batch_search": {
+          "eager": true
+        },
+        "batch_exec": {
+          "eager": true
+        },
+        "batch_edit": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

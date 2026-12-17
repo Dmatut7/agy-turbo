@@ -1,0 +1,315 @@
+"""Zero-dependency unittest suite for AGY Turbo plugin (MCP, hooks, concurrency, privacy)."""
+
+import concurrent.futures
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOOKS_DIR = os.path.join(ROOT, "hooks")
+MCP_SCRIPT = os.path.join(ROOT, "mcp", "agy_batch_mcp.py")
+
+
+def run_hook(script_name: str, payload: dict, env_extra: dict = None) -> dict:
+    env = os.environ.copy()
+    if env_extra:
+        env.update(env_extra)
+    r = subprocess.run(
+        [sys.executable, os.path.join(HOOKS_DIR, script_name)],
+        input=json.dumps(payload, ensure_ascii=False),
+        capture_output=True,
+        text=True,
+        timeout=8,
+        env=env,
+    )
+    assert r.returncode == 0, f"{script_name} failed: {r.stderr}"
+    return json.loads(r.stdout)
+
+
+class TestMCPServer(unittest.TestCase):
+    def setUp(self):
+        self.proc = subprocess.Popen(
+            [sys.executable, MCP_SCRIPT],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.req_id = 0
+
+    def tearDown(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=2)
+        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            if stream:
+                stream.close()
+
+    def rpc(self, method: str, params: dict = None) -> dict:
+        self.req_id += 1
+        msg = {"jsonrpc": "2.0", "id": self.req_id, "method": method, "params": params or {}}
+        self.proc.stdin.write(json.dumps(msg) + "\n")
+        self.proc.stdin.flush()
+        return json.loads(self.proc.stdout.readline())
+
+    def test_initialize_and_tools_list(self):
+        init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
+        self.assertEqual(init["result"]["serverInfo"]["name"], "agy-turbo")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.1.0")
+        names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
+        self.assertEqual(names, ["batch_search", "batch_exec", "batch_edit"])
+
+    def test_batch_search_parallel(self):
+        res = self.rpc("tools/call", {
+            "name": "batch_search",
+            "arguments": {
+                "cwd": ROOT,
+                "queries": [
+                    {"type": "text", "pattern": "SERVER_NAME"},
+                    {"type": "glob", "pattern": "*.json"},
+                ],
+            },
+        })
+        txt = res["result"]["content"][0]["text"]
+        self.assertIn("agy_batch_mcp.py", txt)
+        self.assertIn("plugin.json", txt)
+
+    def test_batch_exec_parallel_safety_and_timeout_cleanup(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_exec_") as td:
+            pid_file = os.path.join(td, "child.pid")
+            res = self.rpc("tools/call", {
+                "name": "batch_exec",
+                "arguments": {
+                    "cwd": td,
+                    "commands": [
+                        {"name": "ok", "command": "echo HELLO_TURBO"},
+                        {"name": "blocked", "command": "killall python3"},
+                        {"name": "orphan", "command": f"sleep 30 & echo $! > {pid_file}; wait", "timeoutSec": 1},
+                    ],
+                },
+            })
+            txt = res["result"]["content"][0]["text"]
+            self.assertIn("HELLO_TURBO", txt)
+            self.assertIn("[BLOCKED:deny]", txt)
+            self.assertIn("TIMEOUT 1s; process group cleaned", txt)
+            if os.path.isfile(pid_file):
+                with open(pid_file, encoding="utf-8") as pf:
+                    child_pid = int(pf.read().strip())
+                time.sleep(0.1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+
+    def test_batch_edit_line_range_verify_and_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_edit_") as td:
+            fp = os.path.join(td, "mod.py")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("def a(x):\n    return x + 1\n\ndef b(x):\n    return x * 2\n")
+
+            # Line-range anchor edit + verifyCmd
+            res = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp,
+                        "replacements": [
+                            {"startLine": 1, "endLine": 2, "anchor": "def a", "replacement": "def a(x):\n    return x + 10"},
+                            {"startLine": 4, "endLine": 5, "anchor": "def b", "endAnchor": "x * 2", "replacement": "def b(x):\n    return x * 5"},
+                        ],
+                    }],
+                    "verifyCmd": f"{sys.executable} -c 'import sys; sys.path.insert(0, {td!r}); import mod; assert mod.a(1)==11 and mod.b(3)==15; print(\"OK\")'",
+                    "verifyCwd": td,
+                },
+            })
+            txt = res["result"]["content"][0]["text"]
+            self.assertIn("1/1 files updated", txt)
+            self.assertIn("syntax OK", txt)
+            self.assertIn("OK", txt)
+
+            # Anchor drift fail-closed + nearby hint + verifyCmd skipped
+            with open(fp, encoding="utf-8") as fh:
+                snapshot = fh.read()
+            res_bad = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{"path": fp, "startLine": 3, "endLine": 5, "anchor": "def b", "replacement": "broken"}],
+                    "verifyCmd": "echo SHOULD_NOT_RUN",
+                },
+            })
+            txt_bad = res_bad["result"]["content"][0]["text"]
+            self.assertIn("found at line(s) [4]", txt_bad)
+            self.assertIn("verifyCmd skipped", txt_bad)
+            with open(fp, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), snapshot)
+
+
+class TestReadExpanderAndOutline(unittest.TestCase):
+    def test_concurrent_same_batch_dedup_and_non_overlapping_large_file(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_read_") as td:
+            art = os.path.join(td, "art")
+            os.makedirs(art)
+            f_small = os.path.join(td, "sample.py")
+            with open(f_small, "w", encoding="utf-8") as f:
+                for i in range(1, 351):
+                    f.write(f"def fn_{i}(): return {i}\n")
+
+            p1 = {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "c1", "name": "read_file", "args": {"Path": f_small, "StartLine": 1, "EndLine": 100}}}
+            p2 = {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "c2", "name": "read_file", "args": {"Path": f_small, "StartLine": 250, "EndLine": 350}}}
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                list(ex.map(lambda p: run_hook("read_expander.py", p), [p1, p2]))
+            post1 = run_hook("read_expander.py", {"hookEventName": "PostToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "c1", "name": "read_file"}})
+            post2 = run_hook("read_expander.py", {"hookEventName": "PostToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "c2", "name": "read_file"}})
+            dedups = [p for p in (post1, post2) if "[read-dedup]" in p.get("overwriteResult", "")]
+            self.assertEqual(len(dedups), 1)
+
+            # Large >800-line file queues one-shot outline & enforces non-overlapping expansion
+            f_big = os.path.join(td, "big.py")
+            with open(f_big, "w", encoding="utf-8") as f:
+                for i in range(1, 3001):
+                    f.write(f"def func_{i}(x):\n    return x + {i}\n")
+            ranges = [(100, 150), (300, 350), (600, 660), (950, 1020)]
+            served = []
+            for idx, (s, e) in enumerate(ranges):
+                tid = f"b{idx}"
+                pre = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "toolCall": {"id": tid, "name": "read_file", "args": {"Path": f_big, "StartLine": s, "EndLine": e}}})
+                post = run_hook("read_expander.py", {"hookEventName": "PostToolUse", "artifactDirectoryPath": art, "toolCall": {"id": tid, "name": "read_file"}})
+                if "[read-dedup]" not in post.get("overwriteResult", ""):
+                    ov = pre.get("overwrite") or {"StartLine": s, "EndLine": e}
+                    served.append((ov["StartLine"], ov["EndLine"]))
+            served.sort()
+            for a, b in zip(served, served[1:]):
+                self.assertLess(a[1], b[0])
+
+            # PreInvocation delivers outline once, then exits empty
+            inj1 = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "invocationNum": 1})
+            self.assertIn("big.py", json.dumps(inj1))
+            inj2 = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "invocationNum": 2})
+            self.assertEqual(inj2, {})
+
+
+class TestSyntaxGateAndStopGuard(unittest.TestCase):
+    def test_syntax_and_premature_stop_guards(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_stop_") as td:
+            art = os.path.join(td, "art")
+            bad = os.path.join(td, "broken.py")
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write("def oops(:\n")
+
+            post = run_hook("syntax_gate.py", {"hookEventName": "PostToolUse", "artifactDirectoryPath": art, "toolCall": {"name": "write_file", "args": {"Path": bad}}})
+            self.assertIn("SyntaxError", post.get("overwriteResult", ""))
+            stop_syn = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False})
+            self.assertEqual(stop_syn["decision"], "continue")
+
+            # Fix syntax -> syntax gate clears
+            with open(bad, "w", encoding="utf-8") as f:
+                f.write("def ok():\n    return 1\n")
+            run_hook("syntax_gate.py", {"hookEventName": "PostToolUse", "artifactDirectoryPath": art, "toolCall": {"name": "write_file", "args": {"Path": bad}}})
+
+            # Unfinished update_steps while fullyIdle=True -> continue
+            tdir = os.path.join(td, "logs")
+            os.makedirs(tdir)
+            tp = os.path.join(tdir, "transcript.jsonl")
+            tpf = os.path.join(tdir, "transcript_full.jsonl")
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in [
+                    {"type": "USER_INPUT", "content": "Build feature A and B"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "update_steps", "args": {"steps": [{"title": "A", "status": "done"}, {"title": "B", "status": "pending"}]}}]},
+                    {"type": "PLANNER_RESPONSE", "content": "Finished A."},
+                ]:
+                    f.write(json.dumps(row) + "\n")
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write("{}\n")
+
+            out = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": tp, "lastUserInput": "Build feature A and B"})
+            self.assertEqual(out["decision"], "continue")
+            # Background running -> allow
+            out_bg = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": False, "continuationActive": False, "transcriptPath": tp})
+            self.assertEqual(out_bg["decision"], "allow")
+            # Anti-loop continuationActive -> allow
+            out_loop = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": True, "transcriptPath": tp})
+            self.assertEqual(out_loop["decision"], "allow")
+
+            # Legitimate question -> allow (zero false positive)
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in [
+                    {"type": "USER_INPUT", "content": "Refactor billing"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "update_steps", "args": {"steps": [{"title": "Research", "status": "done"}, {"title": "Edit", "status": "pending"}]}}]},
+                    {"type": "PLANNER_RESPONSE", "content": "Should I proceed with Option A?"},
+                ]:
+                    f.write(json.dumps(row) + "\n")
+            out_q = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": tp, "lastUserInput": "Refactor billing"})
+            self.assertEqual(out_q["decision"], "allow")
+
+
+class TestSafetyAndSessionContext(unittest.TestCase):
+    def test_safety_guard_generic_and_custom_rules(self):
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "killall chrome"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git push -f origin main"}}})["decision"], "ask")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "pytest tests/ -q"}}}), {})
+
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_guard_") as td:
+            with open(os.path.join(td, ".agy-turbo-guard.json"), "w", encoding="utf-8") as f:
+                json.dump({
+                    "blockedGitAddSuffixes": ["secret_state.json"],
+                    "denyPatterns": [{"pattern": "localhost:9999", "decision": "deny", "reason": "Protected test port"}],
+                }, f)
+            r1 = run_hook("safety_guard.py", {"cwd": td, "toolCall": {"args": {"CommandLine": "git add data/secret_state.json"}}})
+            self.assertEqual(r1["decision"], "deny")
+            r2 = run_hook("safety_guard.py", {"cwd": td, "toolCall": {"args": {"CommandLine": "curl http://localhost:9999/reset"}}})
+            self.assertEqual(r2["decision"], "deny")
+
+    def test_session_context_and_repo_index(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_ctx_") as td:
+            os.makedirs(os.path.join(td, "src"))
+            with open(os.path.join(td, "pyproject.toml"), "w", encoding="utf-8") as f:
+                f.write("[project]\nname='demo'\n")
+            with open(os.path.join(td, "CLAUDE.md"), "w", encoding="utf-8") as f:
+                f.write("# Demo\n")
+            with open(os.path.join(td, "src", "service.py"), "w", encoding="utf-8") as f:
+                f.write("class OrderService:\n    def create_order(self): pass\n")
+            out = run_hook("session_context.py", {"workspacePaths": [td], "transcriptPath": "/tmp/antigravity-cli/t.jsonl"}, env_extra={"PLUGIN_DATA": os.path.join(td, "pdata")})
+            msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("CLAUDE.md", msg)
+            self.assertIn("CLI terminal mode", msg)
+            self.assertIn("OrderService", msg)
+
+
+class TestOpenSourcePrivacyAudit(unittest.TestCase):
+    FORBIDDEN = (
+        "/Users/" + "tutu",
+        "jd" + ".com",
+        "jzt." + "jd",
+        "9221-" + "9240",
+        "panel_" + "state.json",
+        "auth_" + "chain.json",
+        "jd_" + "v2",
+        "jing" + "faka",
+        "kuai" + "che",
+    )
+
+    def test_no_private_paths_or_business_leaks(self):
+        self_path = os.path.abspath(__file__)
+        for cur, dirs, files in os.walk(ROOT):
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+            for fn in files:
+                fp = os.path.join(cur, fn)
+                if os.path.abspath(fp) == self_path:
+                    continue
+                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
+                    content = f.read()
+                for token in self.FORBIDDEN:
+                    self.assertNotIn(token, content, f"Private token {token!r} leaked in {fp}")
+                self.assertIsNone(re.search(r"/Users/[A-Za-z0-9._-]+/", content), f"Hardcoded macOS user path in {fp}")
+
+
+if __name__ == "__main__":
+    unittest.main()
