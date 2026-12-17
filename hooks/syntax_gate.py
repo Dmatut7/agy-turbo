@@ -275,7 +275,122 @@ def extract_turn_state(steps: list, fallback_user_input: str) -> dict:
         "last_user_text": last_user_text,
         "last_reply": last_reply,
         "current_steps": current_steps,
+        "last_user_idx": last_user_idx,
     }
+
+
+def _stringify_output_value(val) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (dict, list)):
+        try:
+            return json.dumps(val, ensure_ascii=False)
+        except Exception:
+            return str(val)
+    return str(val)
+
+
+def _extract_output_blobs(step: dict) -> list:
+    blobs = []
+    for key in ("content", "output", "response", "result"):
+        if key in step:
+            blob = _stringify_output_value(step.get(key))
+            if blob:
+                blobs.append(blob)
+    return blobs
+
+
+def _flag_is_true(blob: str, key: str) -> bool:
+    return re.search(rf'(?<![\w])["\']?{re.escape(key)}["\']?\s*[:=]\s*true\b', blob, re.IGNORECASE) is not None
+
+
+def _flag_is_zero(blob: str, key: str) -> bool:
+    return re.search(rf'(?<![\w])["\']?{re.escape(key)}["\']?\s*[:=]\s*0\b(?!\.\d)', blob, re.IGNORECASE) is not None
+
+
+def _status_is_completed(blob: str) -> bool:
+    return re.search(r'(?<![\w])["\']?status["\']?\s*[:=]\s*["\']?completed\b', blob, re.IGNORECASE) is not None
+
+
+def _try_parse_json_dict(blob: str):
+    s = blob.strip()
+    if not s:
+        return None
+    try:
+        obj = json.loads(s)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        pass
+    start = s.find("{")
+    end = s.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            obj = json.loads(s[start : end + 1])
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            pass
+    return None
+
+
+def _blob_has_pending_wake(blob: str) -> bool:
+    obj = _try_parse_json_dict(blob)
+    if obj is not None:
+        if obj.get("wakeArmed") is not True:
+            return False
+        if obj.get("ready") is True:
+            return False
+        if obj.get("pendingCount") == 0:
+            return False
+        if str(obj.get("status") or "").lower() == "completed":
+            return False
+        return True
+    if not _flag_is_true(blob, "wakeArmed"):
+        return False
+    if _flag_is_true(blob, "ready"):
+        return False
+    if _flag_is_zero(blob, "pendingCount"):
+        return False
+    if _status_is_completed(blob):
+        return False
+    return True
+
+
+def has_pending_external_wake(steps: list, last_user_idx: int) -> bool:
+    """Return True if this turn's latest tool outputs explicitly await an external push wake.
+
+    Looks at the last PLANNER_RESPONSE with tool_calls after `last_user_idx`, then inspects
+    tool output/result records after it. Each blob is judged independently (preferring
+    top-level JSON fields so a partially-completed batch with `results[0].status == "completed"`
+    does not cancel a still-pending top-level `wakeArmed: true`).
+    """
+    if not isinstance(steps, list) or not steps:
+        return False
+
+    last_tc_idx = -1
+    for i in range(len(steps) - 1, last_user_idx, -1):
+        s = steps[i]
+        if not isinstance(s, dict):
+            continue
+        if s.get("type") == "PLANNER_RESPONSE" and s.get("tool_calls"):
+            last_tc_idx = i
+            break
+    if last_tc_idx < 0:
+        return False
+
+    blobs = []
+    for i in range(last_tc_idx + 1, len(steps)):
+        s = steps[i]
+        if not isinstance(s, dict):
+            continue
+        if s.get("type") in ("PLANNER_RESPONSE", "USER_INPUT"):
+            continue
+        blobs.extend(_extract_output_blobs(s))
+    if not blobs:
+        return False
+
+    return any(_blob_has_pending_wake(blob) for blob in blobs)
 
 
 def is_waiting_for_user(reply: str, user_text: str) -> bool:
@@ -435,6 +550,7 @@ def handle_stop(payload: dict) -> None:
     last_reply = turn["last_reply"]
     last_user = turn["last_user_text"]
     current_steps = turn["current_steps"]
+    last_user_idx = turn.get("last_user_idx", -1)
     unfinished = [
         f"- [{x.get('status')}] {x.get('title', '').strip()}"
         for x in current_steps
@@ -473,7 +589,12 @@ def handle_stop(payload: dict) -> None:
             return
 
     # 2B. Unfinished current-turn update_steps while fully idle & not asking user / blocked
-    if unfinished and not is_waiting_for_user(last_reply, last_user):
+    #     (also allow when tool outputs explicitly await an external async push wake)
+    if (
+        unfinished
+        and not is_waiting_for_user(last_reply, last_user)
+        and not has_pending_external_wake(steps, last_user_idx)
+    ):
         if check_and_record_stop_sig(payload, "steps|" + "\n".join(unfinished[:6])):
             print(json.dumps({"decision": "allow"}))
             return

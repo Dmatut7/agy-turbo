@@ -5,13 +5,59 @@
 - When read_expander.py queued >=1 newly-read large-file (>800L) symbol directories,
   atomically consumes and deletes them, injecting a single concise systemMessage so
   the agent sees every existing class/function/route in the file before writing code.
+- Cross-turn dedup: delivered outline hashes are remembered in
+  `scratch/.agy_outlines_sent.json` so the same large outline is never re-injected
+  across turns (pending file is still consumed/deleted).
 """
 
+import hashlib
 import json
 import os
 import sys
 
 MAX_TOTAL_CHARS = 18000
+MAX_SENT_HASHES = 200
+
+
+def outline_hash(txt: str) -> str:
+    return hashlib.sha256(txt.encode("utf-8")).hexdigest()[:16]
+
+
+def load_sent_hashes(sent_file: str):
+    """Return (hashes_list, corrupted_flag). Fail-open to [] on any read/parse error."""
+    if not sent_file or not os.path.isfile(sent_file):
+        return [], False
+    try:
+        with open(sent_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return [], True
+    if not isinstance(data, list):
+        return [], True
+    out = []
+    seen = set()
+    for item in data:
+        if isinstance(item, str) and item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out, False
+
+
+def save_sent_hashes(sent_file: str, hashes_list: list) -> None:
+    if not sent_file:
+        return
+    tmp = f"{sent_file}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(sent_file), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(hashes_list[-MAX_SENT_HASHES:], f, ensure_ascii=False)
+        os.replace(tmp, sent_file)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
 
 
 def main() -> None:
@@ -31,7 +77,9 @@ def main() -> None:
         print("{}")
         return
 
-    pend_dir = os.path.join(art, "scratch", ".agy_outlines_pending")
+    scratch_dir = os.path.join(art, "scratch")
+    pend_dir = os.path.join(scratch_dir, ".agy_outlines_pending")
+    sent_file = os.path.join(scratch_dir, ".agy_outlines_sent.json")
     if not os.path.isdir(pend_dir):
         print("{}")
         return
@@ -46,6 +94,11 @@ def main() -> None:
         print("{}")
         return
 
+    sent_list, sent_corrupt = load_sent_hashes(sent_file)
+    sent_set = set(sent_list)
+    new_hashes = []
+    new_hash_set = set()
+
     blocks = []
     used = 0
     for name in names:
@@ -58,14 +111,29 @@ def main() -> None:
             continue
         if not txt:
             continue
+        h = outline_hash(txt)
+        if h in sent_set or h in new_hash_set:
+            # Already delivered in this session (or earlier in this batch): consume & skip.
+            continue
         if used + len(txt) > MAX_TOTAL_CHARS and blocks:
             continue
         blocks.append(txt)
+        new_hashes.append(h)
+        new_hash_set.add(h)
         used += len(txt)
 
     if not blocks:
         print("{}")
         return
+
+    if new_hashes and not sent_corrupt:
+        merged = []
+        seen = set()
+        for h in sent_list + new_hashes:
+            if h not in seen:
+                seen.add(h)
+                merged.append(h)
+        save_sent_hashes(sent_file, merged[-MAX_SENT_HASHES:])
 
     header = (
         "[Large-File Symbol Outline · Reuse Check]\n"

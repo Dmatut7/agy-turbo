@@ -42,6 +42,38 @@ SERVER_NAME = "agy-turbo"
 SERVER_VERSION = "1.2.0"
 ANCHOR_SNAP_WINDOW = 15
 
+DEFAULT_MAX_OUTPUT_BYTES = 8800
+MIN_MAX_OUTPUT_BYTES = 1024
+MAX_MAX_OUTPUT_BYTES = 36000
+MAX_OUTPUT_BYTES_ENV = "AGY_TURBO_MAX_OUTPUT_BYTES"
+
+
+def effective_max_bytes() -> int:
+    """Hard UTF-8 byte cap for MCP tool responses (env override clamped to 1024..36000)."""
+    raw = os.environ.get(MAX_OUTPUT_BYTES_ENV)
+    if raw is None or not str(raw).strip():
+        return DEFAULT_MAX_OUTPUT_BYTES
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_OUTPUT_BYTES
+    return max(MIN_MAX_OUTPUT_BYTES, min(val, MAX_MAX_OUTPUT_BYTES))
+
+
+def _resolve_output_budget(args: dict) -> int:
+    """Resolve per-call output budget: explicit maxChars capped by effective_max_bytes()."""
+    eff = effective_max_bytes()
+    raw = args.get("maxChars")
+    if raw is None:
+        return eff
+    try:
+        requested = int(raw)
+    except (TypeError, ValueError):
+        return eff
+    if requested <= 0:
+        return eff
+    return min(requested, eff)
+
 
 def _find_bin(name: str, fallbacks=()) -> str:
     found = shutil.which(name)
@@ -119,7 +151,7 @@ TOOL_DEFS = [
                 },
                 "maxChars": {
                     "type": "integer",
-                    "description": "Total output cap in chars (default 16000, max 36000).",
+                    "description": "Optional output cap in chars; hard-capped to 8800 UTF-8 bytes by default to prevent host spillover.",
                 },
             },
             "required": ["cwd", "queries"],
@@ -161,7 +193,7 @@ TOOL_DEFS = [
                 },
                 "maxChars": {
                     "type": "integer",
-                    "description": "Total output cap in chars (default 18000, max 36000).",
+                    "description": "Optional output cap in chars; hard-capped to 8800 UTF-8 bytes by default to prevent host spillover.",
                 },
             },
             "required": ["cwd", "commands"],
@@ -240,6 +272,48 @@ def clip_text(text: str, limit: int) -> str:
     tail = max(0, limit - head - 48)
     omitted = len(text) - head - tail
     return f"{text[:head]}\n... [{omitted} chars omitted] ...\n{text[-tail:] if tail else ''}"
+
+
+def clip_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Clip text so its UTF-8 encoding is <= max_bytes, never splitting multi-byte chars.
+
+    Keeps ~65% head + ~35% tail bytes with an explicit `[N bytes omitted]` marker.
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    try:
+        max_bytes = int(max_bytes)
+    except (TypeError, ValueError):
+        max_bytes = DEFAULT_MAX_OUTPUT_BYTES
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    total = len(raw)
+    if total <= max_bytes:
+        return text
+
+    # Worst-case marker size uses the largest possible omitted byte count (total).
+    max_marker_len = len(f"\n... [{total} bytes omitted] ...\n".encode("utf-8"))
+    if max_bytes <= max_marker_len + 2:
+        # Budget too small for head + marker + tail: keep the longest valid UTF-8 prefix.
+        return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+    avail = max_bytes - max_marker_len
+    head_target = int(avail * 0.65)
+    tail_target = avail - head_target
+
+    head_b = raw[:head_target].decode("utf-8", errors="ignore").encode("utf-8")
+    tail_b = (
+        raw[-tail_target:].decode("utf-8", errors="ignore").encode("utf-8")
+        if tail_target > 0
+        else b""
+    )
+    omitted = max(0, total - len(head_b) - len(tail_b))
+    marker = f"\n... [{omitted} bytes omitted] ...\n".encode("utf-8")
+    result = (head_b + marker + tail_b).decode("utf-8")
+    if len(result.encode("utf-8")) > max_bytes:
+        result = raw[:max_bytes].decode("utf-8", errors="ignore")
+    return result
 
 
 def run_one_search(idx: int, q: dict, base_cwd: str) -> str:
@@ -349,7 +423,8 @@ def handle_batch_search(args: dict) -> str:
     if not isinstance(queries, list) or not queries:
         return "Error: queries must be a non-empty array"
     queries = queries[:12]
-    max_chars = max(1000, min(int(args.get("maxChars") or 16000), 36000))
+    eff_bytes = effective_max_bytes()
+    max_bytes = _resolve_output_budget(args)
 
     t0 = time.perf_counter()
     workers = min(len(queries), 8)
@@ -361,10 +436,12 @@ def handle_batch_search(args: dict) -> str:
             results[i] = fut.result()
 
     total_ms = (time.perf_counter() - t0) * 1000
-    per_budget = max(800, max_chars // len(results))
-    clipped = [clip_text(r or "", per_budget) for r in results]
+    overhead = 120 + 4 * len(results)
+    per_budget = max(128, (max_bytes - overhead) // max(1, len(results)))
+    clipped = [clip_utf8_bytes(r or "", per_budget) for r in results]
     header = f"[batch_search: {len(queries)} queries in {total_ms:.0f}ms wall-time (parallel={workers})]"
-    return clip_text(header + "\n\n" + "\n\n".join(clipped), max_chars)
+    out = clip_utf8_bytes(header + "\n\n" + "\n\n".join(clipped), max_bytes)
+    return clip_utf8_bytes(out, eff_bytes)
 
 
 def run_one_exec(idx: int, item: dict, default_cwd: str):
@@ -386,8 +463,13 @@ def run_one_exec(idx: int, item: dict, default_cwd: str):
 
     proc = None
     try:
+        shell_base = os.path.basename(SHELL_BIN)
+        if shell_base in ("bash", "zsh"):
+            shell_argv = [SHELL_BIN, "-o", "pipefail", "-c", cmd]
+        else:
+            shell_argv = [SHELL_BIN, "-c", cmd]
         proc = subprocess.Popen(
-            [SHELL_BIN, "-c", cmd],
+            shell_argv,
             cwd=cmd_cwd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -401,7 +483,10 @@ def run_one_exec(idx: int, item: dict, default_cwd: str):
         combined = out + (("\n[stderr]\n" + err) if err else "") if out else err
         if not combined:
             combined = "(no output)"
-        ok = proc.returncode == 0
+        # In bash/zsh pipefail, exit 141 on a pipeline means downstream exited 0
+        # and an upstream writer received SIGPIPE (e.g. `cmd | head -n 5`).
+        sigpipe_ok = proc.returncode == 141 and "|" in cmd and shell_base in ("bash", "zsh")
+        ok = proc.returncode == 0 or sigpipe_ok
         tag = f"PASS, {ms:.0f}ms" if ok else f"FAIL exit={proc.returncode}, {ms:.0f}ms"
         return (ok, f"## [{name}] ({tag})\n{combined}")
     except subprocess.TimeoutExpired:
@@ -431,7 +516,8 @@ def handle_batch_exec(args: dict) -> str:
     if not isinstance(commands, list) or not commands:
         return "Error: commands must be a non-empty array"
     commands = commands[:10]
-    max_chars = max(1000, min(int(args.get("maxChars") or 18000), 36000))
+    eff_bytes = effective_max_bytes()
+    max_bytes = _resolve_output_budget(args)
 
     t0 = time.perf_counter()
     results = []
@@ -452,11 +538,13 @@ def handle_batch_exec(args: dict) -> str:
 
     total_ms = (time.perf_counter() - t0) * 1000
     passed = sum(1 for ok, _ in results if ok)
-    per_budget = max(900, max_chars // max(1, len(results)))
-    body = "\n\n".join(clip_text(txt, per_budget) for _, txt in results)
+    overhead = 120 + 4 * len(results)
+    per_budget = max(128, (max_bytes - overhead) // max(1, len(results)))
+    body = "\n\n".join(clip_utf8_bytes(txt, per_budget) for _, txt in results)
     mode = "sequential" if sequential else f"parallel={min(len(commands), 8)}"
     header = f"[batch_exec: {passed}/{len(results)} passed in {total_ms:.0f}ms wall-time ({mode})]"
-    return clip_text(header + "\n\n" + body, max_chars)
+    out = clip_utf8_bytes(header + "\n\n" + body, max_bytes)
+    return clip_utf8_bytes(out, eff_bytes)
 
 
 def _infer_verify_cwd(edits: list) -> str:
@@ -636,6 +724,8 @@ def handle_batch_edit(args: dict) -> str:
     if not isinstance(edits, list) or not edits:
         return "Error: edits must be a non-empty array"
     edits = edits[:15]
+    eff_bytes = effective_max_bytes()
+    max_bytes = _resolve_output_budget(args)
 
     t0 = time.perf_counter()
     reports = []
@@ -703,9 +793,12 @@ def handle_batch_edit(args: dict) -> str:
         else:
             vcwd = str(args.get("verifyCwd") or "").strip() or _infer_verify_cwd(edits)
             _, vtxt = run_one_exec(0, {"name": "verify", "command": verify_cmd, "timeoutSec": 25}, vcwd)
-            out += "\n\n" + clip_text(vtxt, 10000)
+            remaining = max_bytes - len(out.encode("utf-8")) - 4
+            if remaining > 64:
+                out += "\n\n" + clip_utf8_bytes(vtxt, remaining)
 
-    return out
+    out = clip_utf8_bytes(out, max_bytes)
+    return clip_utf8_bytes(out, eff_bytes)
 
 
 # --------------------------------------------------------------------------
