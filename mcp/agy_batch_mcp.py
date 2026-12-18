@@ -39,7 +39,8 @@ except Exception:
 
 
 SERVER_NAME = "agy-turbo"
-SERVER_VERSION = "1.1.0"
+SERVER_VERSION = "1.2.0"
+ANCHOR_SNAP_WINDOW = 15
 
 
 def _find_bin(name: str, fallbacks=()) -> str:
@@ -172,8 +173,9 @@ TOOL_DEFS = [
             "Apply edits across 1-15 files in ONE call (atomic per-file writes + instant syntax check for "
             ".py/.json/.sh/.js/.mjs). Supports two op modes per edit: "
             "(1) Exact-match {target, replacement, replaceAll?} for small edits (<10 lines); "
-            "(2) Fast line-range {startLine, endLine, anchor, replacement} for >=10-line blocks so you do NOT "
-            "waste tokens/time re-typing old target code (`anchor` must be a substring of startLine for safety). "
+            "(2) Fast line-range {startLine, endLine, anchor, endAnchor?, replacement} for >=10-line blocks so you do NOT "
+            "waste tokens/time re-typing old target code (`anchor` on startLine + `endAnchor` on endLine enables safe "
+            "±15-line unique auto-snap against minor line drift). "
             "Optional `verifyCmd` runs a fast lint/single-file test (<=25s) immediately after all writes pass, "
             "saving an entire LLM round-trip."
         ),
@@ -475,13 +477,36 @@ def _infer_verify_cwd(edits: list) -> str:
     return ""
 
 
+def _resolve_anchor_line(lines: list, total: int, req_line: int, needle: str, allow_snap: bool):
+    """Resolve 1-based anchor line; only auto-snaps when allow_snap=True and needle is unique within +-ANCHOR_SNAP_WINDOW."""
+    if 1 <= req_line <= total and needle in lines[req_line - 1].rstrip("\r\n"):
+        return req_line, False, []
+
+    lo = max(1, req_line - ANCHOR_SNAP_WINDOW)
+    hi = min(total, req_line + ANCHOR_SNAP_WINDOW)
+    near = [c for c in range(lo, hi + 1) if needle in lines[c - 1].rstrip("\r\n")]
+    if allow_snap and len(near) == 1:
+        return near[0], True, []
+    if near:
+        return None, False, near[:8]
+
+    all_hits = []
+    for c in range(1, total + 1):
+        if needle in lines[c - 1].rstrip("\r\n"):
+            all_hits.append(c)
+            if len(all_hits) >= 8:
+                break
+    return None, False, all_hits
+
+
 def _apply_file_ops(orig: str, ops: list):
     """Apply line-range anchor ops (reverse order) and/or exact-match ops atomically.
-    Returns (new_text, applied_count, errors_list).
+    Returns (new_text, applied_count, errors_list, snap_notes).
     """
     range_ops = []
     text_ops = []
     errors = []
+    snap_notes = []
 
     for op_i, op in enumerate(ops, 1):
         if not isinstance(op, dict):
@@ -511,7 +536,7 @@ def _apply_file_ops(orig: str, ops: list):
             text_ops.append((op_i, tgt, rep, bool(op.get("replaceAll", False))))
 
     if errors:
-        return orig, 0, errors
+        return orig, 0, errors, snap_notes
 
     new_text = orig
     applied = 0
@@ -519,36 +544,60 @@ def _apply_file_ops(orig: str, ops: list):
     if range_ops:
         lines = orig.splitlines(keepends=True)
         total = len(lines)
-        for op_i, s_ln, e_ln, anchor, end_anchor, _ in range_ops:
-            if e_ln > total:
+        resolved_ops = []
+        for op_i, s_ln, e_ln, anchor, end_anchor, rep in range_ops:
+            has_end_anchor = isinstance(end_anchor, str) and bool(end_anchor.strip())
+            is_single_line = s_ln == e_ln
+            can_snap_start = has_end_anchor or is_single_line
+
+            if not has_end_anchor and e_ln > total:
                 errors.append(f"op#{op_i}: endLine {e_ln} exceeds file length ({total} lines)")
                 continue
-            actual_s = lines[s_ln - 1].rstrip("\r\n")
-            if anchor.strip() not in actual_s:
-                near = []
-                for cand in range(max(1, s_ln - 5), min(total, s_ln + 5) + 1):
-                    if anchor.strip() in lines[cand - 1]:
-                        near.append(cand)
-                hint = f" (found at line(s) {near})" if near else ""
+            if s_ln > total and not can_snap_start:
+                errors.append(f"op#{op_i}: startLine {s_ln} exceeds file length ({total} lines)")
+                continue
+
+            res_s, snapped_s, hint_s = _resolve_anchor_line(lines, total, s_ln, anchor.strip(), allow_snap=can_snap_start)
+            if res_s is None:
+                actual_s = lines[s_ln - 1].rstrip("\r\n") if 1 <= s_ln <= total else "<EOF>"
+                hint = f" (found at line(s) {hint_s})" if hint_s else ""
                 errors.append(
                     f"op#{op_i}: anchor {anchor!r} not on line {s_ln} (actual: {actual_s[:90]!r}){hint}"
                 )
                 continue
-            if isinstance(end_anchor, str) and end_anchor.strip():
-                actual_e = lines[e_ln - 1].rstrip("\r\n")
-                if end_anchor.strip() not in actual_e:
+
+            if has_end_anchor:
+                res_e, snapped_e, hint_e = _resolve_anchor_line(lines, total, e_ln, end_anchor.strip(), allow_snap=True)
+                if res_e is None:
+                    actual_e = lines[e_ln - 1].rstrip("\r\n") if 1 <= e_ln <= total else "<EOF>"
+                    hint = f" (found at line(s) {hint_e})" if hint_e else ""
                     errors.append(
-                        f"op#{op_i}: endAnchor {end_anchor!r} not on line {e_ln} (actual: {actual_e[:90]!r})"
+                        f"op#{op_i}: endAnchor {end_anchor!r} not on line {e_ln} (actual: {actual_e[:90]!r}){hint}"
                     )
                     continue
+                if res_e < res_s:
+                    errors.append(f"op#{op_i}: resolved endLine {res_e} < startLine {res_s} after anchor alignment")
+                    continue
+                if snapped_s:
+                    snap_notes.append(f"L{s_ln}->{res_s}")
+                if snapped_e:
+                    snap_notes.append(f"L{e_ln}->{res_e}")
+            elif is_single_line:
+                res_e = res_s
+                if snapped_s:
+                    snap_notes.append(f"L{s_ln}->{res_s}")
+            else:
+                res_e = e_ln
 
-        ordered = sorted(range_ops, key=lambda x: (x[1], x[2]))
+            resolved_ops.append((op_i, res_s, res_e, anchor, end_anchor, rep))
+
+        ordered = sorted(resolved_ops, key=lambda x: (x[1], x[2]))
         for a, b in zip(ordered, ordered[1:]):
             if a[2] >= b[1]:
                 errors.append(f"op#{a[0]} ({a[1]}-{a[2]}) overlaps op#{b[0]} ({b[1]}-{b[2]})")
 
         if errors:
-            return orig, 0, errors
+            return orig, 0, errors, []
 
         for _, s_ln, e_ln, _, _, rep in reversed(ordered):
             orig_slice = "".join(lines[s_ln - 1 : e_ln])
@@ -579,7 +628,7 @@ def _apply_file_ops(orig: str, ops: list):
         new_text = new_text.replace(tgt, rep) if rep_all else new_text.replace(tgt, rep, 1)
         applied += cnt if rep_all else 1
 
-    return new_text, applied, errors
+    return new_text, applied, errors, snap_notes
 
 
 def handle_batch_edit(args: dict) -> str:
@@ -620,7 +669,7 @@ def handle_batch_edit(args: dict) -> str:
             reports.append(f"[{idx}] FAIL {path}: read error: {e}")
             continue
 
-        new_text, applied, errors = _apply_file_ops(orig, ops)
+        new_text, applied, errors, snap_notes = _apply_file_ops(orig, ops)
         if errors:
             reports.append(f"[{idx}] FAIL {path} (0 changes applied): " + "; ".join(errors))
             continue
@@ -640,7 +689,8 @@ def handle_batch_edit(args: dict) -> str:
         if syn_err:
             syn_errors += 1
         syn_note = f" | SYNTAX ERROR: {syn_err}" if syn_err else " | syntax OK"
-        reports.append(f"[{idx}] OK {path} ({applied} edit(s), lines {delta_lines:+d}){syn_note}")
+        snap_tag = f" [snapped {','.join(snap_notes[:4])}]" if snap_notes else ""
+        reports.append(f"[{idx}] OK {path} ({applied} edit(s), lines {delta_lines:+d}){snap_tag}{syn_note}")
 
     ms = (time.perf_counter() - t0) * 1000
     header = f"[batch_edit: {ok_count}/{len(edits)} files updated in {ms:.0f}ms]"

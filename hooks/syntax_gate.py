@@ -16,16 +16,19 @@
   Guaranteed zero false positives on Q&A/bg-waits and zero infinite loops (`continuationActive` lock).
 """
 
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 SUPPORTED_EXTS = {".py", ".json", ".sh", ".js", ".mjs"}
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
+STOP_DEDUP_TTL_SEC = 600.0
 
 READONLY_USER_CUES = (
     "read-only", "read only", "don't edit", "do not edit", "just explain", "investigate only",
@@ -360,6 +363,33 @@ def check_active_checkbox_doc(user_text: str, repo_root: str):
     return "", []
 
 
+def stop_dedup_file_for(payload: dict) -> str:
+    art = payload.get("artifactDirectoryPath")
+    if isinstance(art, str) and art:
+        d = os.path.join(art, "scratch")
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, ".agy_stop_dedup.json")
+    return ""
+
+
+def check_and_record_stop_sig(payload: dict, sig_text: str) -> bool:
+    """Return True if this exact stop reason was already blocked recently (allow on repeat)."""
+    sfile = stop_dedup_file_for(payload)
+    if not sfile:
+        return False
+    now = time.time()
+    sig = hashlib.sha1(sig_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    raw = load_state(sfile)
+    fresh = {k: v for k, v in raw.items() if isinstance(v, (int, float)) and now - float(v) <= STOP_DEDUP_TTL_SEC}
+    if sig in fresh:
+        del fresh[sig]
+        save_state(sfile, fresh)
+        return True
+    fresh[sig] = now
+    save_state(sfile, fresh)
+    return False
+
+
 def handle_stop(payload: dict) -> None:
     if payload.get("continuationActive"):
         print(json.dumps({"decision": "allow"}))
@@ -427,11 +457,15 @@ def handle_stop(payload: dict) -> None:
                 + "\n".join(f"- [ ] {u}" for u in unchecked)
             )
         if issues:
+            reason_body = "\n\n".join(issues)
+            if check_and_record_stop_sig(payload, "goal|" + reason_body):
+                print(json.dumps({"decision": "allow"}))
+                return
             print(
                 json.dumps(
                     {
                         "decision": "continue",
-                        "reason": "Detected `/goal` completion marker with unfinished items — verify and wrap up before closing:\n" + "\n\n".join(issues),
+                        "reason": "Detected `/goal` completion marker with unfinished items — verify and wrap up before closing:\n" + reason_body,
                     },
                     ensure_ascii=False,
                 )
@@ -440,6 +474,9 @@ def handle_stop(payload: dict) -> None:
 
     # 2B. Unfinished current-turn update_steps while fully idle & not asking user / blocked
     if unfinished and not is_waiting_for_user(last_reply, last_user):
+        if check_and_record_stop_sig(payload, "steps|" + "\n".join(unfinished[:6])):
+            print(json.dumps({"decision": "allow"}))
+            return
         print(
             json.dumps(
                 {

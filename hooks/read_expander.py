@@ -29,12 +29,16 @@ CODE_EXTS = {
 
 MAX_LINES = 800
 MAX_RAW_BYTES = 36000
-ALREADY_WIDE_LINES = 550
-ALREADY_WIDE_BYTES = 28000
+LARGE_FILE_MAX_LINES = 500
+LARGE_FILE_MAX_RAW_BYTES = 24000
+LARGE_ALREADY_WIDE_LINES = 360
+LARGE_ALREADY_WIDE_BYTES = 18000
 MAX_FILE_BYTES_TO_SCAN = 4 * 1024 * 1024
 MAX_OUTLINE_ENTRIES = 220
 MAX_OUTLINE_CHARS = 11000
 BATCH_WINDOW_SEC = 10.0
+WIDEN_COOLDOWN_SEC = 1200.0
+WIDEN_SIZE_RESET_DELTA = 4096
 
 
 def parse_int(val):
@@ -74,9 +78,9 @@ def compute_widened_range(line_bytes, orig_start, orig_end, min_line=1, max_line
             return None
         return (low_bound, high_bound)
 
-    if cur_span >= ALREADY_WIDE_LINES or cur_bytes >= ALREADY_WIDE_BYTES:
+    if cur_span >= LARGE_ALREADY_WIDE_LINES or cur_bytes >= LARGE_ALREADY_WIDE_BYTES:
         return None
-    if cur_span >= MAX_LINES or cur_bytes >= MAX_RAW_BYTES:
+    if cur_span >= LARGE_FILE_MAX_LINES or cur_bytes >= LARGE_FILE_MAX_RAW_BYTES:
         return None
 
     s = orig_start
@@ -85,9 +89,9 @@ def compute_widened_range(line_bytes, orig_start, orig_end, min_line=1, max_line
     used_lines = cur_span
 
     step = 0
-    while used_lines < MAX_LINES and used_bytes < MAX_RAW_BYTES:
-        can_up = s > low_bound and (used_bytes + line_bytes[s - 2] <= MAX_RAW_BYTES)
-        can_down = e < high_bound and (used_bytes + line_bytes[e] <= MAX_RAW_BYTES)
+    while used_lines < LARGE_FILE_MAX_LINES and used_bytes < LARGE_FILE_MAX_RAW_BYTES:
+        can_up = s > low_bound and (used_bytes + line_bytes[s - 2] <= LARGE_FILE_MAX_RAW_BYTES)
+        can_down = e < high_bound and (used_bytes + line_bytes[e] <= LARGE_FILE_MAX_RAW_BYTES)
         if not can_up and not can_down:
             break
         prefer_down = (step % 9) in (0, 2, 4, 6, 8)
@@ -141,7 +145,7 @@ def batch_paths_for(payload: dict):
 
 
 def load_batch_state(cache_path: str, now: float) -> dict:
-    data = {"files": {}, "dedup": {}}
+    data = {"files": {}, "dedup": {}, "widened": {}}
     if not os.path.isfile(cache_path):
         return data
     try:
@@ -150,6 +154,7 @@ def load_batch_state(cache_path: str, now: float) -> dict:
         if isinstance(raw, dict):
             files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
             dedup = raw.get("dedup") if isinstance(raw.get("dedup"), dict) else {}
+            widened = raw.get("widened") if isinstance(raw.get("widened"), dict) else {}
             data["files"] = {
                 k: v for k, v in files.items()
                 if isinstance(v, dict) and now - float(v.get("ts", 0)) <= BATCH_WINDOW_SEC
@@ -157,6 +162,10 @@ def load_batch_state(cache_path: str, now: float) -> dict:
             data["dedup"] = {
                 k: v for k, v in dedup.items()
                 if isinstance(v, dict) and now - float(v.get("ts", 0)) <= BATCH_WINDOW_SEC * 3
+            }
+            data["widened"] = {
+                k: v for k, v in widened.items()
+                if isinstance(v, dict) and now - float(v.get("ts", 0)) <= WIDEN_COOLDOWN_SEC
             }
     except Exception:
         pass
@@ -353,10 +362,11 @@ def handle_pre_tool_use(payload: dict) -> None:
     start_key = "startLine" if "startLine" in args and "StartLine" not in args else "StartLine"
     end_key = "endLine" if "endLine" in args and "EndLine" not in args else "EndLine"
 
-    file_key = f"{os.path.realpath(path)}|{st.st_mtime_ns}|{st.st_size}"
+    real_path = os.path.realpath(path)
+    file_key = f"{real_path}|{st.st_mtime_ns}|{st.st_size}"
     cache_path, lock_path = batch_paths_for(payload)
 
-    def plan_with_existing(existing_ranges):
+    def plan_with_existing(existing_ranges, skip_widen=False):
         for a, b in existing_ranges:
             if a <= req_start and req_end <= b:
                 return ("dedup", (a, b), (req_start, req_start))
@@ -371,7 +381,7 @@ def handle_pre_tool_use(payload: dict) -> None:
         min_bound = max([1] + [b + 1 for a, b in existing_ranges if b < eff_start])
         max_bound = min([total_lines] + [a - 1 for a, b in existing_ranges if a > eff_end])
 
-        if not has_explicit_range:
+        if not has_explicit_range or skip_widen:
             if eff_start != req_start or eff_end != req_end:
                 return ("overwrite", (eff_start, eff_end), (eff_start, eff_end))
             return ("keep", (req_start, req_end), None)
@@ -396,7 +406,16 @@ def handle_pre_tool_use(payload: dict) -> None:
                     data = load_batch_state(cache_path, now)
                     fentry = data["files"].get(file_key) or {"ts": now, "ranges": []}
                     existing = merge_ranges(fentry.get("ranges") or [])
-                    action, cov_or_range, out_range = plan_with_existing(existing)
+
+                    w_prev = data["widened"].get(real_path)
+                    skip_widen = False
+                    if isinstance(w_prev, dict):
+                        age = now - float(w_prev.get("ts", 0))
+                        prev_size = int(w_prev.get("size", st.st_size))
+                        if BATCH_WINDOW_SEC < age <= WIDEN_COOLDOWN_SEC and abs(st.st_size - prev_size) <= WIDEN_SIZE_RESET_DELTA:
+                            skip_widen = True
+
+                    action, cov_or_range, out_range = plan_with_existing(existing, skip_widen=skip_widen)
                     if action == "dedup":
                         if tool_id:
                             data["dedup"][tool_id] = {
@@ -411,6 +430,8 @@ def handle_pre_tool_use(payload: dict) -> None:
                             "ts": now,
                             "ranges": merge_ranges(existing),
                         }
+                        if not skip_widen and (action == "overwrite" or not has_explicit_range):
+                            data["widened"][real_path] = {"ts": now, "size": st.st_size}
                     save_batch_state(cache_path, data)
                 finally:
                     _unlock(lf.fileno())

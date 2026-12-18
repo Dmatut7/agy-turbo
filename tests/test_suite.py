@@ -64,7 +64,7 @@ class TestMCPServer(unittest.TestCase):
     def test_initialize_and_tools_list(self):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-turbo")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.1.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.2.0")
         names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["batch_search", "batch_exec", "batch_edit"])
 
@@ -134,7 +134,7 @@ class TestMCPServer(unittest.TestCase):
             self.assertIn("syntax OK", txt)
             self.assertIn("OK", txt)
 
-            # Anchor drift fail-closed + nearby hint + verifyCmd skipped
+            # Anchor drift fail-closed (multi-line without endAnchor) + nearby hint + verifyCmd skipped
             with open(fp, encoding="utf-8") as fh:
                 snapshot = fh.read()
             res_bad = self.rpc("tools/call", {
@@ -149,6 +149,75 @@ class TestMCPServer(unittest.TestCase):
             self.assertIn("verifyCmd skipped", txt_bad)
             with open(fp, encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), snapshot)
+
+            # v1.2.0: dual-anchored drift (+2 lines and endLine past EOF) auto-snaps uniquely & safely
+            res_snap = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp,
+                        "startLine": 6,
+                        "endLine": 7,
+                        "anchor": "def b",
+                        "endAnchor": "x * 5",
+                        "replacement": "def b(x):\n    return x * 9",
+                    }],
+                },
+            })
+            txt_snap = res_snap["result"]["content"][0]["text"]
+            self.assertIn("1/1 files updated", txt_snap)
+            self.assertIn("[snapped L6->4,L7->5]", txt_snap)
+            with open(fp, encoding="utf-8") as fh:
+                self.assertIn("return x * 9", fh.read())
+
+            # v1.2.0: single-line edit with drifted anchor auto-snaps uniquely
+            res_s1 = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp,
+                        "startLine": 3,
+                        "endLine": 3,
+                        "anchor": "x + 10",
+                        "replacement": "    return x + 42",
+                    }],
+                },
+            })
+            self.assertIn("[snapped L3->2]", res_s1["result"]["content"][0]["text"])
+
+            # v1.2.0: ambiguous anchor within +-15 lines fails closed; missing endAnchor prints full-file line hint
+            fp2 = os.path.join(td, "ambig.py")
+            with open(fp2, "w", encoding="utf-8") as f:
+                f.write("x = 1\n" + "\n".join(f"v_{i} = {i}" for i in range(25)) + "\nTAG_DUP = 1\nTAG_DUP = 2\nEND_FAR = 99\n")
+            res_amb = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp2,
+                        "startLine": 25,
+                        "endLine": 28,
+                        "anchor": "TAG_DUP",
+                        "endAnchor": "END_FAR",
+                        "replacement": "replaced",
+                    }],
+                },
+            })
+            self.assertIn("found at line(s) [27, 28]", res_amb["result"]["content"][0]["text"])
+            res_far = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp2,
+                        "startLine": 1,
+                        "endLine": 5,
+                        "anchor": "x = 1",
+                        "endAnchor": "END_FAR",
+                        "replacement": "replaced",
+                    }],
+                },
+            })
+            self.assertIn("endAnchor 'END_FAR' not on line 5", res_far["result"]["content"][0]["text"])
+            self.assertIn("found at line(s) [29]", res_far["result"]["content"][0]["text"])
 
 
 class TestReadExpanderAndOutline(unittest.TestCase):
@@ -194,6 +263,43 @@ class TestReadExpanderAndOutline(unittest.TestCase):
             inj2 = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "invocationNum": 2})
             self.assertEqual(inj2, {})
 
+    def test_v120_cooldown_and_large_file_500_cap(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_v120_read_") as td:
+            art = os.path.join(td, "art")
+            os.makedirs(art)
+            # 650-line medium file (<=800L) STILL widens to full 1-650 on first read
+            f_med = os.path.join(td, "med.py")
+            with open(f_med, "w", encoding="utf-8") as f:
+                for i in range(1, 651):
+                    f.write(f"x_{i} = {i}\n")
+            pre1 = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "m1", "name": "read_file", "args": {"Path": f_med, "StartLine": 10, "EndLine": 40}}})
+            self.assertEqual(pre1["overwrite"], {"StartLine": 1, "EndLine": 650})
+
+            # Backdate batch + widened timestamps by 30s (past 10s batch window, inside 20m cooldown)
+            cache_p = os.path.join(art, "scratch", ".agy_read_batch.json")
+            with open(cache_p, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            for v in st.get("files", {}).values():
+                v["ts"] -= 30
+            for v in st.get("widened", {}).values():
+                v["ts"] -= 30
+            with open(cache_p, "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+
+            # Spot-check on recently widened file honors exact requested lines (no repeat widen)
+            pre2 = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "m2", "name": "read_file", "args": {"Path": f_med, "StartLine": 200, "EndLine": 230}}})
+            self.assertEqual(pre2, {})
+
+            # >800-line large file caps widened span at <=500 lines
+            f_huge = os.path.join(td, "huge.py")
+            with open(f_huge, "w", encoding="utf-8") as f:
+                for i in range(1, 2001):
+                    f.write(f"val_{i} = {i}\n")
+            pre_h = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "h1", "name": "read_file", "args": {"Path": f_huge, "StartLine": 800, "EndLine": 820}}})
+            ov = pre_h["overwrite"]
+            self.assertLessEqual(ov["EndLine"] - ov["StartLine"] + 1, 500)
+            self.assertGreaterEqual(ov["EndLine"] - ov["StartLine"] + 1, 450)
+
 
 class TestSyntaxGateAndStopGuard(unittest.TestCase):
     def test_syntax_and_premature_stop_guards(self):
@@ -230,6 +336,19 @@ class TestSyntaxGateAndStopGuard(unittest.TestCase):
 
             out = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": tp, "lastUserInput": "Build feature A and B"})
             self.assertEqual(out["decision"], "continue")
+            # v1.2.0: repeating exact same stop signature allows on 2nd attempt (prevents cross-window nag loops)
+            out_repeat = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": tp, "lastUserInput": "Build feature A and B"})
+            self.assertEqual(out_repeat["decision"], "allow")
+            # Different unfinished step still blocks
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in [
+                    {"type": "USER_INPUT", "content": "Build feature C"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "update_steps", "args": {"steps": [{"title": "C", "status": "in_progress"}]}}]},
+                    {"type": "PLANNER_RESPONSE", "content": "Stopping."},
+                ]:
+                    f.write(json.dumps(row) + "\n")
+            out_new = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": tp, "lastUserInput": "Build feature C"})
+            self.assertEqual(out_new["decision"], "continue")
             # Background running -> allow
             out_bg = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": False, "continuationActive": False, "transcriptPath": tp})
             self.assertEqual(out_bg["decision"], "allow")
