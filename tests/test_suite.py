@@ -64,7 +64,7 @@ class TestMCPServer(unittest.TestCase):
     def test_initialize_and_tools_list(self):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-turbo")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.5.0")
         names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["batch_search", "batch_exec", "batch_edit"])
 
@@ -366,6 +366,61 @@ class TestReadExpanderAndOutline(unittest.TestCase):
             # v1.3.0: inverted StartLine > EndLine inside 20m cooldown is swapped and forced to overwrite
             pre_inv = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "m3", "name": "read_file", "args": {"Path": f_med, "StartLine": 150, "EndLine": 100}}})
             self.assertEqual(pre_inv["overwrite"], {"StartLine": 100, "EndLine": 150})
+
+    def test_v150_cross_turn_unchanged_reread_dedup_and_invalidation(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_v150_dedup_") as td:
+            art = os.path.join(td, "art")
+            os.makedirs(art)
+            doc = os.path.join(td, "review.md")
+            with open(doc, "w", encoding="utf-8") as f:
+                for i in range(1, 221):
+                    f.write(f"Review item #{i}: detailed finding text for audit\n")
+            tp = os.path.join(td, "transcript.jsonl")
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "content": "read doc"}) + "\n")
+
+            # 1. First read of .md is untouched (never blindly widens docs)
+            pre1 = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "d1", "name": "read_file", "args": {"Path": doc, "StartLine": 1, "EndLine": 200}}})
+            self.assertEqual(pre1, {})
+
+            # Expire 10s same-batch window (push back 60s, still well inside 30m session dedup TTL)
+            cache_p = os.path.join(art, "scratch", ".agy_read_batch.json")
+            with open(cache_p, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            for v in st.get("files", {}).values():
+                v["ts"] -= 60
+            for v in st.get("session_reads", {}).values():
+                v["ts"] -= 60
+            with open(cache_p, "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+
+            # 2. Cross-turn repeat of >=60 lines on unchanged .md is deduped cleanly
+            pre2 = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "d2", "name": "read_file", "args": {"Path": doc, "StartLine": 10, "EndLine": 180}}})
+            self.assertEqual(pre2["overwrite"], {"StartLine": 10, "EndLine": 10})
+            post2 = run_hook("read_expander.py", {"hookEventName": "PostToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "d2", "name": "read_file"}})
+            self.assertIn("Unchanged file re-read skipped", post2.get("overwriteResult", ""))
+
+            # 3. Narrow <60-line (<3KB) spot-check is allowed freely (zero friction before edits)
+            pre_small = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "d3", "name": "read_file", "args": {"Path": doc, "StartLine": 20, "EndLine": 50}}})
+            self.assertEqual(pre_small, {})
+
+            # 4. After CHECKPOINT compaction, cross-turn dedup auto-clears and allows full re-read
+            with open(tp, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "CHECKPOINT", "step_index": 77, "created_at": "2026-12-20T04:00:00Z"}) + "\n")
+            pre_after_ckpt = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "d4", "name": "read_file", "args": {"Path": doc, "StartLine": 1, "EndLine": 200}}})
+            self.assertEqual(pre_after_ckpt, {})
+
+            # 5. After editing file (size/mtime changes), dedup auto-invalidates even without compaction
+            with open(cache_p, "r", encoding="utf-8") as fh:
+                st = json.load(fh)
+            for v in st.get("files", {}).values():
+                v["ts"] -= 60
+            with open(cache_p, "w", encoding="utf-8") as fh:
+                json.dump(st, fh)
+            with open(doc, "a", encoding="utf-8") as f:
+                f.write("New finding added\n")
+            pre_after_edit = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "d5", "name": "read_file", "args": {"Path": doc, "StartLine": 1, "EndLine": 200}}})
+            self.assertEqual(pre_after_edit, {})
 
 
 class TestSyntaxGateAndStopGuard(unittest.TestCase):

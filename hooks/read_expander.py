@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """PreToolUse & PostToolUse hook for read_file:
-- Physically widen narrow code reads up to 800 lines / 36 KB raw.
-- Deduplicate & prevent overlapping ranges across parallel read_file calls in the same batch
-  (atomic flock per-conversation 10s window, keyed by realpath + mtime_ns + size).
+- Physically widen narrow code reads up to 800 lines / 36 KB raw (<=800L files) or 500 lines / 24 KB (>800L files).
+- 20-minute widen cooldown so spot-checks on recently widened files stay compact (with inverted StartLine>EndLine fix).
+- Deduplicate & prevent overlapping ranges across parallel read_file calls in the same 10s batch (atomic flock).
+- Deduplicate cross-turn unchanged re-reads (>=60 lines or >=3 KB) within the same non-compacted session (30m TTL,
+  covering both code and .md/.txt/.json/.yaml/.toml docs; auto-clears on file mtime/size change or CHECKPOINT).
 - Queue one-shot full-file symbol outlines for >800-line files (shared symbol_index.py).
 """
 
@@ -26,6 +28,10 @@ CODE_EXTS = {
     ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".hpp",
     ".sh", ".zsh", ".rb",
 }
+DOC_DEDUP_EXTS = {
+    ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sql", ".xml",
+}
+DEDUP_EXTS = CODE_EXTS | DOC_DEDUP_EXTS
 
 MAX_LINES = 800
 MAX_RAW_BYTES = 36000
@@ -39,6 +45,10 @@ MAX_OUTLINE_CHARS = 11000
 BATCH_WINDOW_SEC = 10.0
 WIDEN_COOLDOWN_SEC = 1200.0
 WIDEN_SIZE_RESET_DELTA = 4096
+SESSION_DEDUP_TTL_SEC = 1800.0
+CROSS_TURN_DEDUP_MIN_LINES = 60
+CROSS_TURN_DEDUP_MIN_BYTES = 3072
+CKPT_TAIL_SCAN_BYTES = 512 * 1024
 
 
 def parse_int(val):
@@ -53,6 +63,37 @@ def parse_int(val):
         if s.isdigit():
             return int(s)
     return None
+
+
+def latest_checkpoint_id(transcript_path: str) -> str:
+    """Fast tail scan for latest CHECKPOINT ID (only invoked on potential cross-turn repeat)."""
+    if not transcript_path or not os.path.isfile(transcript_path):
+        return ""
+    try:
+        size = os.path.getsize(transcript_path)
+        with open(transcript_path, "rb") as f:
+            if size > CKPT_TAIL_SCAN_BYTES:
+                f.seek(size - CKPT_TAIL_SCAN_BYTES)
+                raw = f.read()
+                nl = raw.find(b"\n")
+                raw = raw[nl + 1 :] if nl != -1 else b""
+            else:
+                raw = f.read()
+    except OSError:
+        return ""
+    if b'"CHECKPOINT"' not in raw:
+        return ""
+    last_id = ""
+    for line in raw.splitlines():
+        if b'"CHECKPOINT"' not in line:
+            continue
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(obj, dict) and obj.get("type") == "CHECKPOINT":
+            last_id = f"{obj.get('step_index', '')}|{obj.get('created_at', '')}"
+    return last_id
 
 
 def compute_widened_range(line_bytes, orig_start, orig_end, min_line=1, max_line=None):
@@ -145,7 +186,7 @@ def batch_paths_for(payload: dict):
 
 
 def load_batch_state(cache_path: str, now: float) -> dict:
-    data = {"files": {}, "dedup": {}, "widened": {}}
+    data = {"files": {}, "dedup": {}, "widened": {}, "session_reads": {}, "last_ckpt": ""}
     if not os.path.isfile(cache_path):
         return data
     try:
@@ -155,6 +196,7 @@ def load_batch_state(cache_path: str, now: float) -> dict:
             files = raw.get("files") if isinstance(raw.get("files"), dict) else {}
             dedup = raw.get("dedup") if isinstance(raw.get("dedup"), dict) else {}
             widened = raw.get("widened") if isinstance(raw.get("widened"), dict) else {}
+            sreads = raw.get("session_reads") if isinstance(raw.get("session_reads"), dict) else {}
             data["files"] = {
                 k: v for k, v in files.items()
                 if isinstance(v, dict) and now - float(v.get("ts", 0)) <= BATCH_WINDOW_SEC
@@ -167,6 +209,11 @@ def load_batch_state(cache_path: str, now: float) -> dict:
                 k: v for k, v in widened.items()
                 if isinstance(v, dict) and now - float(v.get("ts", 0)) <= WIDEN_COOLDOWN_SEC
             }
+            data["session_reads"] = {
+                k: v for k, v in sreads.items()
+                if isinstance(v, dict) and now - float(v.get("ts", 0)) <= SESSION_DEDUP_TTL_SEC
+            }
+            data["last_ckpt"] = str(raw.get("last_ckpt") or "")
     except Exception:
         pass
     return data
@@ -229,10 +276,18 @@ def handle_post_tool_use(payload: dict) -> None:
     fname = entry.get("name") or "file"
     req_s, req_e = entry.get("req", [1, 1])
     cov_s, cov_e = entry.get("cov", [1, 1])
-    msg = (
-        f"[read-dedup] Duplicate same-batch read skipped: {fname} lines {req_s}-{req_e} "
-        f"are already included in lines {cov_s}-{cov_e} returned by your parallel read_file call in this turn."
-    )
+    kind = entry.get("kind") or "batch"
+    if kind == "session":
+        msg = (
+            f"[read-dedup] Unchanged file re-read skipped: {fname} lines {req_s}-{req_e} "
+            f"(file mtime/size unchanged; already covered in lines {cov_s}-{cov_e} earlier in this non-compacted session). "
+            "Reuse the copy already in context, or request a narrow <60-line window if you need exact line verification."
+        )
+    else:
+        msg = (
+            f"[read-dedup] Duplicate same-batch read skipped: {fname} lines {req_s}-{req_e} "
+            f"are already included in lines {cov_s}-{cov_e} returned by your parallel read_file call in this turn."
+        )
     print(json.dumps({"overwriteResult": msg}, ensure_ascii=False))
 
 
@@ -303,9 +358,10 @@ def handle_pre_tool_use(payload: dict) -> None:
         return
 
     _, ext = os.path.splitext(path.lower())
-    if ext not in CODE_EXTS:
+    if ext not in DEDUP_EXTS:
         print("{}")
         return
+    is_code = ext in CODE_EXTS
 
     try:
         st = os.stat(path)
@@ -329,7 +385,7 @@ def handle_pre_tool_use(payload: dict) -> None:
         print("{}")
         return
 
-    if total_lines > MAX_LINES and ext in OUTLINE_EXTS:
+    if is_code and total_lines > MAX_LINES and ext in OUTLINE_EXTS:
         try:
             src_text = raw_bytes.decode("utf-8", errors="replace")
             maybe_queue_outline(path, ext, src_text, total_lines, payload)
@@ -358,17 +414,20 @@ def handle_pre_tool_use(payload: dict) -> None:
         req_end = req_start
         acc = 0
         for idx in range(req_start - 1, min(total_lines, req_start - 1 + MAX_LINES)):
-            if acc + line_bytes[idx] > 42000 and idx > req_start - 1:
+            if acc + line_bytes[idx] > 40000 and idx > req_start - 1:
                 break
             acc += line_bytes[idx]
             req_end = idx + 1
 
+    req_span = req_end - req_start + 1
+    req_bytes = sum(line_bytes[req_start - 1 : req_end])
     start_key = "startLine" if "startLine" in args and "StartLine" not in args else "StartLine"
     end_key = "endLine" if "endLine" in args and "EndLine" not in args else "EndLine"
 
     real_path = os.path.realpath(path)
     file_key = f"{real_path}|{st.st_mtime_ns}|{st.st_size}"
     cache_path, lock_path = batch_paths_for(payload)
+    tp = str(payload.get("transcriptPath") or "")
 
     def plan_with_existing(existing_ranges, skip_widen=False):
         for a, b in existing_ranges:
@@ -385,7 +444,7 @@ def handle_pre_tool_use(payload: dict) -> None:
         min_bound = max([1] + [b + 1 for a, b in existing_ranges if b < eff_start])
         max_bound = min([total_lines] + [a - 1 for a, b in existing_ranges if a > eff_end])
 
-        if not has_explicit_range or skip_widen:
+        if not is_code or not has_explicit_range or skip_widen:
             if swapped_range or eff_start != req_start or eff_end != req_end:
                 return ("overwrite", (eff_start, eff_end), (eff_start, eff_end))
             return ("keep", (req_start, req_end), None)
@@ -411,31 +470,70 @@ def handle_pre_tool_use(payload: dict) -> None:
                     fentry = data["files"].get(file_key) or {"ts": now, "ranges": []}
                     existing = merge_ranges(fentry.get("ranges") or [])
 
-                    w_prev = data["widened"].get(real_path)
-                    skip_widen = False
-                    if isinstance(w_prev, dict):
-                        age = now - float(w_prev.get("ts", 0))
-                        prev_size = int(w_prev.get("size", st.st_size))
-                        if BATCH_WINDOW_SEC < age <= WIDEN_COOLDOWN_SEC and abs(st.st_size - prev_size) <= WIDEN_SIZE_RESET_DELTA:
-                            skip_widen = True
+                    sentry = data["session_reads"].get(file_key)
+                    session_hit = None
+                    if (
+                        isinstance(sentry, dict)
+                        and not existing
+                        and (req_span >= CROSS_TURN_DEDUP_MIN_LINES or req_bytes >= CROSS_TURN_DEDUP_MIN_BYTES)
+                    ):
+                        ckpt_id = latest_checkpoint_id(tp)
+                        if ckpt_id and ckpt_id != data.get("last_ckpt", ""):
+                            data["session_reads"] = {}
+                            data["last_ckpt"] = ckpt_id
+                        else:
+                            if ckpt_id and not data.get("last_ckpt"):
+                                data["last_ckpt"] = ckpt_id
+                            for a, b in merge_ranges(sentry.get("ranges") or []):
+                                if a <= req_start and req_end <= b:
+                                    session_hit = (a, b)
+                                    break
 
-                    action, cov_or_range, out_range = plan_with_existing(existing, skip_widen=skip_widen)
-                    if action == "dedup":
+                    if session_hit is not None:
+                        action = "dedup"
+                        cov_or_range = session_hit
+                        out_range = (req_start, req_start)
                         if tool_id:
                             data["dedup"][tool_id] = {
                                 "ts": now,
+                                "kind": "session",
                                 "name": os.path.basename(path),
                                 "req": [req_start, req_end],
-                                "cov": [cov_or_range[0], cov_or_range[1]],
+                                "cov": [session_hit[0], session_hit[1]],
                             }
                     else:
-                        existing.append([cov_or_range[0], cov_or_range[1]])
-                        data["files"][file_key] = {
-                            "ts": now,
-                            "ranges": merge_ranges(existing),
-                        }
-                        if not skip_widen and (action == "overwrite" or not has_explicit_range):
-                            data["widened"][real_path] = {"ts": now, "size": st.st_size}
+                        w_prev = data["widened"].get(real_path)
+                        skip_widen = False
+                        if isinstance(w_prev, dict):
+                            age = now - float(w_prev.get("ts", 0))
+                            prev_size = int(w_prev.get("size", st.st_size))
+                            if BATCH_WINDOW_SEC < age <= WIDEN_COOLDOWN_SEC and abs(st.st_size - prev_size) <= WIDEN_SIZE_RESET_DELTA:
+                                skip_widen = True
+
+                        action, cov_or_range, out_range = plan_with_existing(existing, skip_widen=skip_widen)
+                        if action == "dedup":
+                            if tool_id:
+                                data["dedup"][tool_id] = {
+                                    "ts": now,
+                                    "kind": "batch",
+                                    "name": os.path.basename(path),
+                                    "req": [req_start, req_end],
+                                    "cov": [cov_or_range[0], cov_or_range[1]],
+                                }
+                        else:
+                            existing.append([cov_or_range[0], cov_or_range[1]])
+                            data["files"][file_key] = {
+                                "ts": now,
+                                "ranges": merge_ranges(existing),
+                            }
+                            s_ranges = list((data["session_reads"].get(file_key) or {}).get("ranges") or [])
+                            s_ranges.append([cov_or_range[0], cov_or_range[1]])
+                            data["session_reads"][file_key] = {
+                                "ts": now,
+                                "ranges": merge_ranges(s_ranges),
+                            }
+                            if is_code and not skip_widen and (action == "overwrite" or not has_explicit_range):
+                                data["widened"][real_path] = {"ts": now, "size": st.st_size}
                     save_batch_state(cache_path, data)
                 finally:
                     _unlock(lf.fileno())

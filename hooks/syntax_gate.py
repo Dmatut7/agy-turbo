@@ -26,7 +26,7 @@ import sys
 import time
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
-SUPPORTED_EXTS = {".py", ".json", ".sh", ".js", ".mjs"}
+SUPPORTED_EXTS = {".py", ".json", ".sh", ".js", ".mjs", ".go"}
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
 STOP_DEDUP_TTL_SEC = 600.0
 
@@ -119,6 +119,25 @@ def check_syntax(path: str):
             if r.returncode != 0:
                 err = (r.stderr or r.stdout or "").strip().splitlines()
                 return "JS syntax error: " + " | ".join(err[:4])
+            return None
+        except Exception:
+            return None
+
+    if ext == ".go":
+        gofmt = find_bin("gofmt", ("/opt/homebrew/bin/gofmt", "/usr/local/go/bin/gofmt", "/usr/bin/gofmt"))
+        if not gofmt:
+            return None
+        try:
+            r = subprocess.run(
+                [gofmt, "-e", path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=4,
+            )
+            if r.returncode != 0:
+                err = (r.stderr or "").strip().splitlines()
+                return "Go syntax error: " + " | ".join(err[:4])
             return None
         except Exception:
             return None
