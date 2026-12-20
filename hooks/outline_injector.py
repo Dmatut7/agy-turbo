@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """PreInvocation hook: zero-overhead delivery of:
-1. Post-compaction persistent memory recovery (_global/MEMORY.md + project MEMORY.md + head+tail decision docs, once per CHECKPOINT).
-2. Queued big-file (>800L) symbol outlines (from read_expander.py).
-3. Anti-black-box progress nudge every 4 silent consecutive tool rounds (human-readable inline status; skips background /swarm workers).
-4. Periodic MEMORY.md consolidation nudge on turn start when >150 lines or >=24h stale (debounced 6h).
+1. Post-compaction persistent two-tier memory recovery (once per CHECKPOINT).
+2. Turn-start (invocationNum==0) cross-window & subagent memory index sync (only when fingerprint changed or missing).
+3. Queued big-file (>800L) symbol outlines (from read_expander.py).
+4. Anti-black-box progress nudge every 4 silent consecutive tool rounds (human-readable inline status; skips background /swarm workers).
+5. Periodic MEMORY.md index consolidation nudge on turn start (>150 lines or >=24h stale, debounced 6h).
 """
 
 import json
@@ -15,17 +16,17 @@ if HOOKS_DIR not in sys.path:
     sys.path.insert(0, HOOKS_DIR)
 
 from memory_store import (
-    GLOBAL_MEMORY_FILE,
     _load_json,
     _save_json,
     check_consolidation_nudge,
+    collect_global_memory_block,
     collect_project_memory_text,
-    read_global_memory,
+    memory_fingerprint,
     workspace_roots_from_payload,
 )
 
 MAX_TOTAL_CHARS = 18000
-MAX_MEMORY_CHARS = 5200
+MAX_MEMORY_CHARS = 5800
 TAIL_SCAN_BYTES = 512 * 1024
 PROGRESS_INTERVAL_ROUNDS = 4
 SILENT_LOOKBACK_ROUNDS = 4
@@ -178,33 +179,11 @@ def _silent_progress_summary(raw: bytes) -> tuple:
     return True, " · ".join(parts)
 
 
-def _collect_memory_block(payload: dict, tail_raw: bytes) -> str:
-    art = payload.get("artifactDirectoryPath")
-    if not isinstance(art, str) or not art or not tail_raw:
-        return ""
-    ckpt_id = _latest_checkpoint_id(tail_raw)
-    if not ckpt_id:
-        return ""
-
-    scratch = os.path.join(art, "scratch")
-    state_path = os.path.join(scratch, ".agy_compact_mem.json")
-    state = _load_json(state_path)
-    if state.get("last_ckpt") == ckpt_id:
-        return ""
-
-    try:
-        os.makedirs(scratch, exist_ok=True)
-    except OSError:
-        return ""
-    _save_json(state_path, {"last_ckpt": ckpt_id})
-
-    roots = workspace_roots_from_payload(payload)
+def _assemble_memory_chunks(roots: list, include_decision_docs: bool) -> list:
     chunks = []
     used = 0
-    g_txt, g_lines, g_trunc = read_global_memory()
-    if g_txt:
-        gnote = f"\n({g_lines} lines total, truncated; full file at `{GLOBAL_MEMORY_FILE}`)" if g_trunc else ""
-        gblock = f"=== [Global] Auto-Memory _global/MEMORY.md ===\n{g_txt}{gnote}"
+    gblock = collect_global_memory_block(include_missing_hint=False)
+    if gblock:
         chunks.append(gblock)
         used += len(gblock) + 2
 
@@ -212,20 +191,76 @@ def _collect_memory_block(payload: dict, tail_raw: bytes) -> str:
         rem = MAX_MEMORY_CHARS - used
         if rem < 250:
             break
-        block = collect_project_memory_text(root, include_missing_hint=False, max_chars=rem)
+        block = collect_project_memory_text(
+            root,
+            include_missing_hint=False,
+            include_decision_docs=include_decision_docs,
+            max_chars=rem,
+        )
         if block:
             chunks.append(block)
             used += len(block) + 2
+    return chunks
 
-    if not chunks:
-        return ""
 
-    return (
-        "[Post-Compaction Memory Recovery]\n"
-        "Context compaction just completed. Persistent auto-memory and latest decision docs have been restored below "
-        "(treat memory as hints and verify current code before editing):\n\n"
-        + "\n\n".join(chunks)
-    )
+def _collect_memory_block(payload: dict, tail_raw: bytes) -> tuple:
+    """Return (text, did_compact_recover). Handles BOTH post-compaction recovery AND turn-0 cross-window/subagent sync."""
+    art = payload.get("artifactDirectoryPath")
+    roots = workspace_roots_from_payload(payload)
+    fp = memory_fingerprint(roots)
+
+    scratch = os.path.join(art, "scratch") if isinstance(art, str) and art else ""
+    sync_path = os.path.join(scratch, ".agy_mem_sync.json") if scratch else ""
+
+    if scratch and tail_raw:
+        ckpt_id = _latest_checkpoint_id(tail_raw)
+        if ckpt_id:
+            state_path = os.path.join(scratch, ".agy_compact_mem.json")
+            state = _load_json(state_path)
+            if state.get("last_ckpt") != ckpt_id:
+                try:
+                    os.makedirs(scratch, exist_ok=True)
+                except OSError:
+                    return "", False
+                _save_json(state_path, {"last_ckpt": ckpt_id})
+                if fp and sync_path:
+                    _save_json(sync_path, {"fp": fp})
+                chunks = _assemble_memory_chunks(roots, include_decision_docs=True)
+                if chunks:
+                    ver_tag = f" [mem-ver:{fp}]" if fp else ""
+                    return (
+                        f"[Post-Compaction Memory Recovery{ver_tag}]\n"
+                        "Context compaction just completed. Two-tier persistent memory directories "
+                        "and latest decision docs have been restored below. Main & subagents: `read_file` relevant topic `.md` files before editing:\n\n"
+                        + "\n\n".join(chunks),
+                        True,
+                    )
+
+    if payload.get("invocationNum") == 0 and fp:
+        sync_state = _load_json(sync_path) if sync_path else {}
+        last_fp = str(sync_state.get("fp") or "")
+        ver_bytes = f"[mem-ver:{fp}]".encode("utf-8")
+        if last_fp == fp:
+            return "", False
+        if not last_fp and tail_raw and ver_bytes in tail_raw:
+            if sync_path:
+                _save_json(sync_path, {"fp": fp})
+            return "", False
+
+        chunks = _assemble_memory_chunks(roots, include_decision_docs=False)
+        if sync_path:
+            _save_json(sync_path, {"fp": fp})
+        if not chunks:
+            return "", False
+        return (
+            f"[Memory Index Sync [mem-ver:{fp}]]\n"
+            "Loaded updated two-tier memory directories for this main/subagent session. "
+            "Whenever details are missing from context, `read_file` the relevant topic `.md` files below:\n\n"
+            + "\n\n".join(chunks),
+            False,
+        )
+
+    return "", False
 
 
 def _collect_consolidation_nudge(payload: dict) -> str:
@@ -314,10 +349,11 @@ def main() -> None:
     tp = str(payload.get("transcriptPath") or "")
     tail_raw = _read_tail_bytes(tp) if tp else b""
 
+    mem_block, _ = _collect_memory_block(payload, tail_raw)
     prog_msg, prog_user_md = _collect_progress_nudge(payload, tail_raw, tp)
     parts = []
     for block in (
-        _collect_memory_block(payload, tail_raw),
+        mem_block,
         _collect_outline_block(payload),
         prog_msg,
         _collect_consolidation_nudge(payload),

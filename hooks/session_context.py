@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""SessionStart hook: fast (0-token, incremental cached) workspace context, external Auto-Memory, and symbol index.
+"""SessionStart hook: fast (0-token, incremental cached) workspace context, two-tier Auto-Memory, and symbol index.
 
-1. Injects cross-project _global/MEMORY.md and per-repo external MEMORY.md (or exact hashed paths when empty).
-2. Triggers debounced periodic consolidation nudges when project MEMORY.md grows stale or exceeds 150 lines.
-3. Bridges CLAUDE.md and architecture/decision docs (head+tail clipped) when a repo doesn't have AGENTS.md/GEMINI.md.
-4. Detects CLI sessions (antigravity-cli) to recommend terminal-friendly compact tables.
-5. Injects an incrementally cached cross-file module & public-symbol map (<=5.2 KB).
+1. Injects two-tier external memory (_global + per-repo MEMORY.md index + unlisted topic auto-discovery).
+2. Stamps [mem-ver:<fp>] + writes .agy_mem_sync.json so PreInvocation skips duplicate turn-0 sync while
+   subagents and already-open windows auto-sync whenever memories change.
+3. Bridges CLAUDE.md and architecture/decision docs, detects CLI terminal mode, and injects an incrementally cached symbol map.
 """
 
 import json
@@ -18,11 +17,11 @@ if HOOKS_DIR not in sys.path:
     sys.path.insert(0, HOOKS_DIR)
 
 from memory_store import (
-    GLOBAL_MAX_LINES,
-    GLOBAL_MEMORY_FILE,
+    _save_json,
     check_consolidation_nudge,
+    collect_global_memory_block,
     collect_project_memory_text,
-    read_global_memory,
+    memory_fingerprint,
     workspace_roots_from_payload,
 )
 from symbol_index import build_repo_index
@@ -50,34 +49,39 @@ def main() -> None:
     notices = []
     memory_blocks = []
 
-    # 1. Detect CLI sessions for terminal-friendly formatting
     transcript_path = str(payload.get("transcriptPath") or "")
     if "/antigravity-cli/" in transcript_path or "\\antigravity-cli\\" in transcript_path:
         notices.append(
             "CLI terminal mode: avoid wide multi-column Markdown tables; prefer compact Unicode box tables or bullet comparisons."
         )
 
-    # 2. Cross-project global memory (or exact path hint when absent)
-    g_txt, g_lines, g_trunc = read_global_memory()
-    if g_txt:
-        gnote = f"\n({g_lines} lines total, truncated; full file at `{GLOBAL_MEMORY_FILE}`)" if g_trunc else ""
-        memory_blocks.append(f"=== [Global] Auto-Memory _global/MEMORY.md (`{GLOBAL_MEMORY_FILE}`) ===\n{g_txt}{gnote}")
-    else:
-        notices.append(
-            f"Global cross-project memory path: `{GLOBAL_MEMORY_FILE}` (outside Git, <={GLOBAL_MAX_LINES} lines; record explicit cross-project user preferences here with YYYY-MM-DD dates)."
-        )
-
-    # 3. Per-workspace memory, decision docs, CLAUDE.md bridge, and repo symbol map
     roots = workspace_roots_from_payload(payload)
+    fp = memory_fingerprint(roots)
+
+    g_block = collect_global_memory_block(include_missing_hint=True)
+    if g_block:
+        if g_block.startswith("- "):
+            notices.append(g_block[2:])
+        else:
+            memory_blocks.append(g_block)
+
     repo_maps = []
     cache_dir = get_cache_dir()
 
     for root in roots:
         base = os.path.basename(os.path.normpath(root))
 
-        mem_block = collect_project_memory_text(root, include_missing_hint=True, max_chars=4800)
+        mem_block = collect_project_memory_text(
+            root,
+            include_missing_hint=True,
+            include_decision_docs=True,
+            max_chars=5200,
+        )
         if mem_block:
-            memory_blocks.append(mem_block)
+            if mem_block.startswith("- ") and "===" not in mem_block:
+                notices.append(mem_block[2:])
+            else:
+                memory_blocks.append(mem_block)
 
         nudge = check_consolidation_nudge(root)
         if nudge:
@@ -109,6 +113,10 @@ def main() -> None:
         except Exception:
             pass
 
+    art = payload.get("artifactDirectoryPath")
+    if fp and isinstance(art, str) and art:
+        _save_json(os.path.join(art, "scratch", ".agy_mem_sync.json"), {"fp": fp})
+
     if not notices and not memory_blocks and not repo_maps:
         print("{}")
         return
@@ -117,7 +125,8 @@ def main() -> None:
     if notices:
         sections.append("[AGY Turbo Context]\n" + "\n".join(f"- {n}" for n in notices))
     if memory_blocks:
-        sections.append("\n\n".join(memory_blocks))
+        ver_tag = f" [mem-ver:{fp}]" if fp else ""
+        sections.append(f"[Two-Tier Auto-Memory Index{ver_tag}]\n\n" + "\n\n".join(memory_blocks))
     if repo_maps:
         sections.append("\n\n".join(repo_maps))
 

@@ -64,7 +64,7 @@ class TestMCPServer(unittest.TestCase):
     def test_initialize_and_tools_list(self):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-turbo")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.3.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.4.0")
         names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["batch_search", "batch_exec", "batch_edit"])
 
@@ -466,10 +466,11 @@ class TestSafetyAndSessionContext(unittest.TestCase):
     def test_session_context_memory_recovery_and_progress_visibility(self):
         with tempfile.TemporaryDirectory(prefix="agy_turbo_ctx_") as td:
             mem_root = os.path.join(td, "mem_root")
-            env_mem = {"PLUGIN_DATA": os.path.join(td, "pdata"), "AGY_TURBO_MEMORY_DIR": mem_root}
             repo = os.path.join(td, "demo_repo")
             os.makedirs(os.path.join(repo, "src"))
             os.makedirs(os.path.join(repo, "docs"))
+            env_mem = {"PLUGIN_DATA": os.path.join(td, "pdata"), "AGY_TURBO_MEMORY_DIR": mem_root}
+
             with open(os.path.join(repo, "pyproject.toml"), "w", encoding="utf-8") as f:
                 f.write("[project]\nname='demo'\n")
             with open(os.path.join(repo, "CLAUDE.md"), "w", encoding="utf-8") as f:
@@ -479,43 +480,80 @@ class TestSafetyAndSessionContext(unittest.TestCase):
             with open(os.path.join(repo, "src", "service.py"), "w", encoding="utf-8") as f:
                 f.write("class OrderService:\n    def create_order(self): pass\n")
 
-            # 1. SessionStart when memory files don't exist yet injects exact paths + CLAUDE.md + symbol map
-            out = run_hook("session_context.py", {"workspacePaths": [repo], "transcriptPath": "/tmp/antigravity-cli/t.jsonl"}, env_extra=env_mem)
+            art = os.path.join(td, "art")
+            os.makedirs(art)
+
+            # 1. SessionStart injects exact two-tier dir hint + CLAUDE.md + symbol map
+            out = run_hook("session_context.py", {"workspacePaths": [repo], "artifactDirectoryPath": art, "transcriptPath": "/tmp/antigravity-cli/t.jsonl"}, env_extra=env_mem)
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("CLAUDE.md", msg)
             self.assertIn("CLI terminal mode", msg)
             self.assertIn("OrderService", msg)
-            self.assertIn("_global/MEMORY.md", msg)
+            self.assertIn("_global", msg)
             self.assertIn("HEAD_DECISION_001", msg)
             self.assertIn("TAIL_LATEST_DECISION_999", msg)
 
-            # Extract exact hashed MEMORY.md path and write both global and project memory
-            m = re.search(r"external memory path: `([^`]+MEMORY\.md)`", msg)
-            self.assertIsNotNone(m)
-            proj_mem = m.group(1)
-            os.makedirs(os.path.dirname(proj_mem), exist_ok=True)
-            with open(proj_mem, "w", encoding="utf-8") as f:
-                f.write("- [2026-12-20] PROJECT_FACT_ALPHA\n")
+            # Extract exact project memory dir and write two-tier MEMORY.md + listed & unlisted topics
+            m = re.search(r"two-tier memory directory: `([^`]+)`", msg)
+            self.assertIsNotNone(m, msg)
+            proj_dir = m.group(1)
+            os.makedirs(proj_dir, exist_ok=True)
+            with open(os.path.join(proj_dir, "MEMORY.md"), "w", encoding="utf-8") as f:
+                f.write("- [Alpha Topic](alpha-topic.md) — PROJECT_FACT_ALPHA\n")
+            with open(os.path.join(proj_dir, "alpha-topic.md"), "w", encoding="utf-8") as f:
+                f.write("---\ndescription: Alpha topic details\n---\nFull alpha details.\n")
+            with open(os.path.join(proj_dir, "orphan-gotcha.md"), "w", encoding="utf-8") as f:
+                f.write("---\ndescription: UNLISTED_ORPHAN_SUMMARY\n---\nDetailed orphan gotcha.\n")
             os.makedirs(os.path.join(mem_root, "_global"), exist_ok=True)
             with open(os.path.join(mem_root, "_global", "MEMORY.md"), "w", encoding="utf-8") as f:
                 f.write("- [2026-12-20] GLOBAL_PREF_BETA\n")
 
-            # 2. Fresh SessionStart automatically loads both _global and project MEMORY.md
-            out2 = run_hook("session_context.py", {"workspacePaths": [repo]}, env_extra=env_mem)
+            # 2. Fresh SessionStart loads _global + MEMORY.md + auto-discovers unlisted orphan topic
+            art2 = os.path.join(td, "art2")
+            os.makedirs(art2)
+            out2 = run_hook("session_context.py", {"workspacePaths": [repo], "artifactDirectoryPath": art2}, env_extra=env_mem)
             msg2 = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("PROJECT_FACT_ALPHA", msg2)
             self.assertIn("GLOBAL_PREF_BETA", msg2)
+            self.assertIn("orphan-gotcha.md", msg2)
+            self.assertIn("UNLISTED_ORPHAN_SUMMARY", msg2)
+            self.assertIn("[mem-ver:", msg2)
+
+            # 2b. Turn-0 after SessionStart skips duplicate injection (same fingerprint)
+            tp2 = os.path.join(td, "t2.jsonl")
+            with open(tp2, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "SYSTEM_MESSAGE", "content": msg2}) + "\n")
+            self.assertEqual(
+                run_hook("outline_injector.py", {"artifactDirectoryPath": art2, "workspacePaths": [repo], "transcriptPath": tp2, "invocationNum": 0}, env_extra=env_mem),
+                {},
+            )
+
+            # 2c. Subagent without SessionStart gets instant Memory Index Sync on invocationNum=0, silent when unchanged
+            art_sub = os.path.join(td, "art_sub")
+            os.makedirs(art_sub)
+            sub_sync = run_hook("outline_injector.py", {"artifactDirectoryPath": art_sub, "workspacePaths": [repo], "invocationNum": 0}, env_extra=env_mem)
+            sub_txt = sub_sync["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("[Memory Index Sync", sub_txt)
+            self.assertIn("alpha-topic.md", sub_txt)
+            self.assertEqual(
+                run_hook("outline_injector.py", {"artifactDirectoryPath": art_sub, "workspacePaths": [repo], "invocationNum": 0}, env_extra=env_mem),
+                {},
+            )
+
+            # 2d. Cross-window hot-sync: adding a new topic triggers turn-0 sync in already-open session
+            with open(os.path.join(proj_dir, "new-rule.md"), "w", encoding="utf-8") as f:
+                f.write("---\ndescription: FRESH_CROSS_WINDOW_RULE\n---\nDetails.\n")
+            hot = run_hook("outline_injector.py", {"artifactDirectoryPath": art_sub, "workspacePaths": [repo], "invocationNum": 0}, env_extra=env_mem)
+            self.assertIn("FRESH_CROSS_WINDOW_RULE", hot["injectSteps"][0]["systemMessage"]["systemMessage"])
 
             # 3. Post-compaction recovery injects once per CHECKPOINT (and skips duplicate CHECKPOINT)
-            art = os.path.join(td, "art")
-            os.makedirs(art)
             tp = os.path.join(td, "transcript.jsonl")
             with open(tp, "w", encoding="utf-8") as f:
                 f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "continue"}) + "\n")
                 f.write(json.dumps({"type": "CHECKPOINT", "step_index": 50, "created_at": "2026-12-20T01:00:00Z"}) + "\n")
             rec1 = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "workspacePaths": [repo], "transcriptPath": tp, "invocationNum": 1}, env_extra=env_mem)
             rec_txt = rec1["injectSteps"][0]["systemMessage"]["systemMessage"]
-            self.assertIn("[Post-Compaction Memory Recovery]", rec_txt)
+            self.assertIn("[Post-Compaction Memory Recovery", rec_txt)
             self.assertIn("GLOBAL_PREF_BETA", rec_txt)
             self.assertIn("PROJECT_FACT_ALPHA", rec_txt)
             self.assertIn("TAIL_LATEST_DECISION_999", rec_txt)

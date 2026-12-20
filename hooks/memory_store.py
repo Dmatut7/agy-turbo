@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Shared external Auto-Memory store for AGY Turbo (stored outside Git).
+"""Shared two-tier external Auto-Memory store for AGY Turbo (stored outside Git).
 
-- Keeps per-repo persistent memory under ~/.gemini/config/memory/<slug>-<sha1[:8]>/MEMORY.md (<=200 lines / 10 KB).
-- Keeps optional cross-project preferences under ~/.gemini/config/memory/_global/MEMORY.md (<=80 lines / 4 KB).
-- Never pollutes project Git repositories or creates ad-hoc docs/XX-*.md sprawl.
-- Tracks consolidation metadata (.meta.json) to trigger gentle periodic cleanup (>150L or >=24h, debounced 6h).
-- Provides head+tail clipping (35% head + 65% newest tail) for large decision docs so newest decisions are never cut off.
+Two-tier unlimited-capacity architecture (inspired by Claude Code):
+- `MEMORY.md` is a lightweight table-of-contents index (1 line per topic + filename + summary; <=200 lines).
+- Detailed topic files (`<topic>.md` in the same directory) have NO cap on count or length.
+- Automatically discovers unlisted `*.md` topic files so nothing is ever orphaned.
+- Computes a <1ms stat-only fingerprint for zero-overhead cross-window & subagent hot-sync on turn start.
 """
 
 import hashlib
@@ -15,11 +15,12 @@ import re
 import time
 
 MEMORY_ROOT = os.environ.get("AGY_TURBO_MEMORY_DIR", "").strip() or os.path.expanduser("~/.gemini/config/memory")
-GLOBAL_MEMORY_FILE = os.path.join(MEMORY_ROOT, "_global", "MEMORY.md")
+GLOBAL_MEMORY_DIR = os.path.join(MEMORY_ROOT, "_global")
+GLOBAL_MEMORY_FILE = os.path.join(GLOBAL_MEMORY_DIR, "MEMORY.md")
 GLOBAL_MAX_LINES = 80
 GLOBAL_MAX_BYTES = 4000
 MAX_MEMORY_LINES = 200
-MAX_MEMORY_BYTES = 10000
+MAX_MEMORY_BYTES = 12000
 CONSOLIDATE_LINE_THRESHOLD = 150
 CONSOLIDATE_INTERVAL_SEC = 24 * 3600.0
 CONSOLIDATE_NUDGE_COOLDOWN_SEC = 6 * 3600.0
@@ -91,7 +92,7 @@ def clip_doc(text: str, limit: int, head_and_tail: bool = False) -> tuple:
 
 
 def _read_capped_memory(fp: str, max_lines: int, max_bytes: int) -> tuple:
-    """Return (clipped_text, total_lines, was_truncated) for a memory markdown file."""
+    """Return (clipped_text, total_lines, was_truncated) for a memory index markdown file."""
     if not os.path.isfile(fp):
         return "", 0, False
     try:
@@ -111,6 +112,132 @@ def _read_capped_memory(fp: str, max_lines: int, max_bytes: int) -> tuple:
     return txt, total_lines, trunc
 
 
+def _extract_topic_summary(fp: str) -> str:
+    """Read YAML frontmatter `description:` or first heading/non-empty line from a topic file."""
+    try:
+        with open(fp, "r", encoding="utf-8", errors="replace") as f:
+            head = f.read(1600)
+    except OSError:
+        return ""
+    lines = head.splitlines()
+    if lines and lines[0].strip() == "---":
+        for ln in lines[1:25]:
+            s = ln.strip()
+            if s == "---":
+                break
+            if s.lower().startswith("description:"):
+                val = s.split(":", 1)[1].strip().strip('"').strip("'")
+                if val:
+                    return val[:96]
+    in_fm = bool(lines and lines[0].strip() == "---")
+    for ln in lines[1:] if in_fm else lines:
+        s = ln.strip()
+        if in_fm:
+            if s == "---":
+                in_fm = False
+            continue
+        if not s:
+            continue
+        s = s.lstrip("#").strip()
+        if s:
+            return s[:96]
+    return ""
+
+
+def list_topic_files(mem_dir: str) -> list:
+    """Return sorted list of (rel_name, abs_path, summary) for topic *.md files (excluding MEMORY.md)."""
+    if not mem_dir or not os.path.isdir(mem_dir):
+        return []
+    found = []
+    scan_dirs = [(mem_dir, "")]
+    topics_sub = os.path.join(mem_dir, "topics")
+    if os.path.isdir(topics_sub):
+        scan_dirs.append((topics_sub, "topics/"))
+    for dpath, prefix in scan_dirs:
+        try:
+            names = sorted(os.listdir(dpath))
+        except OSError:
+            continue
+        for fn in names:
+            if not fn.endswith(".md") or fn.startswith("."):
+                continue
+            if not prefix and fn.upper() == "MEMORY.MD":
+                continue
+            fp = os.path.join(dpath, fn)
+            if not os.path.isfile(fp):
+                continue
+            found.append((prefix + fn, fp, _extract_topic_summary(fp)))
+    return found
+
+
+def _format_memory_dir_block(title: str, mem_dir: str, max_lines: int, max_bytes: int, read_only: bool = False) -> str:
+    """Format a two-tier memory directory (MEMORY.md index + any unlisted topic *.md files)."""
+    if not mem_dir or not os.path.isdir(mem_dir):
+        return ""
+    idx_fp = os.path.join(mem_dir, "MEMORY.md")
+    idx_txt, idx_lines, idx_trunc = _read_capped_memory(idx_fp, max_lines, max_bytes)
+    topics = list_topic_files(mem_dir)
+    if not idx_txt and not topics:
+        return ""
+
+    parts = []
+    if idx_txt:
+        parts.append(idx_txt)
+        if idx_trunc:
+            parts.append(f"(index has {idx_lines} lines total, truncated; full index at `{idx_fp}`)")
+
+    unlisted = [
+        (rel, fp, summ) for rel, fp, summ in topics
+        if rel not in idx_txt and os.path.basename(rel) not in idx_txt
+    ]
+    if unlisted:
+        ul_lines = ["[Unlisted Topic Files (auto-discovered, read_file on demand)]"]
+        for rel, fp, summ in unlisted[:40]:
+            ul_lines.append(f"- `{rel}` — {summ}" if summ else f"- `{rel}`")
+        if len(unlisted) > 40:
+            ul_lines.append(f"- ... ({len(unlisted) - 40} more files in `{mem_dir}`)")
+        parts.append("\n".join(ul_lines))
+
+    topic_note = f"{len(topics)} topic file(s)" if topics else "no split topic files yet"
+    mode_tag = "read-only bridge" if read_only else "outside Git"
+    footer = (
+        f"(dir: `{mem_dir}` | {topic_note} | {mode_tag}; "
+        "main & subagents: `read_file` relevant topic `.md` files whenever details are missing from context, and verify current source before editing)"
+    )
+    return f"=== {title} ===\n" + "\n\n".join(parts) + f"\n{footer}"
+
+
+def memory_fingerprint(roots: list) -> str:
+    """Fast (<1ms) stat-only fingerprint across _global and project memory dirs."""
+    entries = []
+    dirs = [GLOBAL_MEMORY_DIR]
+    for root in roots:
+        dirs.append(memory_dir_for(root))
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        scan = [d]
+        tsub = os.path.join(d, "topics")
+        if os.path.isdir(tsub):
+            scan.append(tsub)
+        for sd in scan:
+            try:
+                for fn in sorted(os.listdir(sd)):
+                    if not fn.endswith(".md") or fn.startswith("."):
+                        continue
+                    fp = os.path.join(sd, fn)
+                    try:
+                        st = os.stat(fp)
+                        entries.append(f"{fp}|{st.st_mtime_ns}|{st.st_size}")
+                    except OSError:
+                        continue
+            except OSError:
+                continue
+    if not entries:
+        return ""
+    return hashlib.sha1("\n".join(entries).encode("utf-8", errors="ignore")).hexdigest()[:10]
+
+
 def read_memory_index(root: str) -> tuple:
     """Return (clipped_text, total_lines, was_truncated) for external project MEMORY.md."""
     return _read_capped_memory(memory_file_for(root), MAX_MEMORY_LINES, MAX_MEMORY_BYTES)
@@ -122,7 +249,7 @@ def read_global_memory() -> tuple:
 
 
 def check_consolidation_nudge(root: str, now: float = None) -> str:
-    """Return a 1-line maintenance nudge if MEMORY.md needs pruning/consolidation (debounced 6h)."""
+    """Return a 1-line maintenance nudge if MEMORY.md index needs pruning/consolidation (debounced 6h)."""
     fp = memory_file_for(root)
     if not os.path.isfile(fp):
         return ""
@@ -153,10 +280,10 @@ def check_consolidation_nudge(root: str, now: float = None) -> str:
 
     reason = ""
     if line_count > CONSOLIDATE_LINE_THRESHOLD:
-        reason = f"reached {line_count} lines (over {CONSOLIDATE_LINE_THRESHOLD}-line budget)"
+        reason = f"index reached {line_count} lines (over {CONSOLIDATE_LINE_THRESHOLD}-line index target)"
     elif line_count >= CONSOLIDATE_MIN_LINES_FOR_TIME and now - last_cons >= CONSOLIDATE_INTERVAL_SEC:
         hours = int((now - last_cons) // 3600)
-        reason = f"not consolidated for {hours}h ({line_count} lines)"
+        reason = f"index not consolidated for {hours}h ({line_count} lines)"
 
     if not reason:
         return ""
@@ -166,36 +293,64 @@ def check_consolidation_nudge(root: str, now: float = None) -> str:
     meta["lines"] = line_count
     _save_json(mp, meta)
     return (
-        f"[Memory Consolidation] Project memory `{fp}` {reason}. "
-        f"Before wrapping up, merge duplicates, prune stale entries for removed files, "
-        f"convert relative dates to absolute YYYY-MM-DD dates, and keep it <={CONSOLIDATE_LINE_THRESHOLD} lines (outside Git)."
+        f"[Memory Consolidation] Project memory index `{fp}` {reason}. "
+        f"Move long prose into sibling `<topic>.md` files (unlimited count/size), prune stale entries, "
+        f"and keep `MEMORY.md` as a concise <= {CONSOLIDATE_LINE_THRESHOLD}-line index (outside Git)."
     )
 
 
-def collect_project_memory_text(root: str, include_missing_hint: bool = False, max_chars: int = 5200) -> str:
-    """Collect external MEMORY.md + key project decision docs (head+tail clipped) for one workspace."""
+def collect_global_memory_block(include_missing_hint: bool = False) -> str:
+    block = _format_memory_dir_block(
+        "[Global] Auto-Memory Directory _global",
+        GLOBAL_MEMORY_DIR,
+        GLOBAL_MAX_LINES,
+        GLOBAL_MAX_BYTES,
+        read_only=False,
+    )
+    if block:
+        return block
+    if include_missing_hint:
+        return (
+            f"- Global cross-project memory directory: `{GLOBAL_MEMORY_DIR}` "
+            f"(index `{GLOBAL_MEMORY_FILE}` <={GLOBAL_MAX_LINES} lines; put long topics in sibling `.md` files with no length cap)."
+        )
+    return ""
+
+
+def collect_project_memory_text(
+    root: str,
+    include_missing_hint: bool = False,
+    include_decision_docs: bool = True,
+    max_chars: int = 5600,
+) -> str:
+    """Collect two-tier external memory (MEMORY.md index + unlisted topics + read-only Claude bridge) + decision docs."""
     base = os.path.basename(os.path.normpath(root)) or root
+    mem_dir = memory_dir_for(root)
     mem_fp = memory_file_for(root)
     chunks = []
     used = 0
 
-    mem_txt, mem_lines, mem_trunc = read_memory_index(root)
-    if mem_txt:
-        clipped, _ = clip_doc(mem_txt, min(3200, max_chars), head_and_tail=True)
-        note = (
-            f"\n({mem_lines} lines total, truncated; full file at `{mem_fp}`; treat memory as hints and verify current code before editing)"
-            if mem_trunc
-            else "\n(treat memory as hints and verify current code before editing)"
-        )
-        block = f"=== [{base}] Auto-Memory MEMORY.md (outside Git) ===\n{clipped}{note}"
-        chunks.append(block)
-        used += len(block) + 2
+    proj_block = _format_memory_dir_block(
+        f"[{base}] Two-Tier Auto-Memory Directory",
+        mem_dir,
+        MAX_MEMORY_LINES,
+        MAX_MEMORY_BYTES,
+        read_only=False,
+    )
+    if proj_block:
+        clipped, _ = clip_doc(proj_block, min(3600, max_chars), head_and_tail=True)
+        chunks.append(clipped)
+        used += len(clipped) + 2
     elif include_missing_hint:
-        chunks.append(
-            f"- Project `{base}` external memory path: `{mem_fp}` (outside Git, keep <={MAX_MEMORY_LINES} lines; "
-            f"record user preferences, corrections, and confirmed decisions here with YYYY-MM-DD dates instead of creating ad-hoc docs)."
+        hint = (
+            f"- Project `{base}` two-tier memory directory: `{mem_dir}` "
+            f"(keep `{mem_fp}` as a concise <= {MAX_MEMORY_LINES}-line index; store detailed decisions/gotchas in sibling `<topic>.md` files with no count/size cap, outside Git)."
         )
-        used += len(chunks[-1]) + 2
+        chunks.append(hint)
+        used += len(hint) + 2
+
+    if not include_decision_docs:
+        return "\n\n".join(chunks)
 
     candidates = [
         (".agy-memory.md", 2600, True),

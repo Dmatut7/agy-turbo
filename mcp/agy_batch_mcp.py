@@ -41,7 +41,7 @@ except Exception:
 
 
 SERVER_NAME = "agy-turbo"
-SERVER_VERSION = "1.3.0"
+SERVER_VERSION = "1.4.0"
 ANCHOR_SNAP_WINDOW = 15
 _WRITE_LOCK = threading.Lock()
 _EDIT_LOCK = threading.Lock()

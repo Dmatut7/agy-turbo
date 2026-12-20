@@ -18,6 +18,7 @@
 4. **Reuse before writing new code**:
    - Check the injected repository symbol map and run `batch_search` before creating new helpers or endpoints. Extend or fix existing implementations and delete dead code when replacing old logic.
 
-5. **External Auto-Memory & honest completion**:
-   - Record durable user preferences, corrections, and confirmed architectural decisions with absolute `YYYY-MM-DD` dates in the exact external `MEMORY.md` path injected by `SessionStart` (`<=200` lines, outside Git; cross-project preferences go in `_global/MEMORY.md` `<=80` lines). Treat memory as hints and always verify current source files before acting.
+5. **Two-Tier Unlimited Auto-Memory (main & subagents) & honest completion**:
+   - Keep `MEMORY.md` as a concise table-of-contents index (`<=200` lines, 1 line per topic with filename + summary, outside Git; cross-project preferences in `_global/MEMORY.md` `<=80` lines). Store detailed decisions, gotchas, `Why`, and `How to apply` in unlimited sibling `<topic>.md` files (with YAML `description` and absolute `YYYY-MM-DD` dates).
+   - **Mandatory read for main & subagents**: Before editing (or whenever details are missing from context), inspect the injected memory index and `read_file` all relevant `<topic>.md` files; pass relevant topic paths when delegating to subagents. Always verify current source files before acting.
    - In `/goal` or multi-step tasks, verify against the user's requirements and workspace state before closing out — never treat a narrow temporary checklist as full completion. Avoid unnecessary mid-session model or thinking-effort switches that invalidate prompt cache.
