@@ -64,7 +64,7 @@ class TestMCPServer(unittest.TestCase):
     def test_initialize_and_tools_list(self):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-turbo")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.2.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.3.0")
         names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["batch_search", "batch_exec", "batch_edit"])
 
@@ -219,6 +219,69 @@ class TestMCPServer(unittest.TestCase):
             self.assertIn("endAnchor 'END_FAR' not on line 5", res_far["result"]["content"][0]["text"])
             self.assertIn("found at line(s) [29]", res_far["result"]["content"][0]["text"])
 
+            # v1.3.0: target_not_found includes closest-line diagnostic hint & executable mode preserved
+            os.chmod(fp, 0o755)
+            res_hint = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {"edits": [{"path": fp, "target": "return x + 49", "replacement": "return x"}]},
+            })
+            self.assertIn("closest: L2 'return x + 42'", res_hint["result"]["content"][0]["text"])
+            res_mode = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {"edits": [{"path": fp, "target": "return x + 42", "replacement": "return x + 43"}]},
+            })
+            self.assertIn("1/1 files updated", res_mode["result"]["content"][0]["text"])
+            self.assertEqual(os.stat(fp).st_mode & 0o777, 0o755)
+
+    def test_v130_concurrent_rpc_dispatch_and_same_file_edit_lock(self):
+        # Out-of-order NDJSON concurrency: fast call jumps ahead of slow 0.9s call
+        t0 = time.perf_counter()
+        self.req_id += 1
+        slow_id = self.req_id
+        self.proc.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": slow_id, "method": "tools/call",
+            "params": {"name": "batch_exec", "arguments": {"cwd": ROOT, "commands": [{"name": "slow", "command": "sleep 0.9 && echo SLOW_OK"}]}},
+        }) + "\n")
+        self.req_id += 1
+        fast_id = self.req_id
+        self.proc.stdin.write(json.dumps({
+            "jsonrpc": "2.0", "id": fast_id, "method": "tools/call",
+            "params": {"name": "batch_exec", "arguments": {"cwd": ROOT, "commands": [{"name": "fast", "command": "echo FAST_OK"}]}},
+        }) + "\n")
+        self.proc.stdin.flush()
+
+        r1 = json.loads(self.proc.stdout.readline())
+        t_fast = time.perf_counter() - t0
+        r2 = json.loads(self.proc.stdout.readline())
+        self.assertEqual(r1["id"], fast_id)
+        self.assertIn("FAST_OK", r1["result"]["content"][0]["text"])
+        self.assertLess(t_fast, 0.5)
+        self.assertEqual(r2["id"], slow_id)
+        self.assertIn("SLOW_OK", r2["result"]["content"][0]["text"])
+
+        # Concurrent batch_edit on the same file preserves both edits cleanly
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_cedit_") as td:
+            fp = os.path.join(td, "shared.py")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("a = 1\nb = 2\nc = 3\n")
+            self.req_id += 1
+            id1 = self.req_id
+            self.req_id += 1
+            id2 = self.req_id
+            self.proc.stdin.write(json.dumps({
+                "jsonrpc": "2.0", "id": id1, "method": "tools/call",
+                "params": {"name": "batch_edit", "arguments": {"edits": [{"path": fp, "target": "a = 1", "replacement": "a = 10"}]}},
+            }) + "\n")
+            self.proc.stdin.write(json.dumps({
+                "jsonrpc": "2.0", "id": id2, "method": "tools/call",
+                "params": {"name": "batch_edit", "arguments": {"edits": [{"path": fp, "target": "c = 3", "replacement": "c = 30"}]}},
+            }) + "\n")
+            self.proc.stdin.flush()
+            _ = json.loads(self.proc.stdout.readline())
+            _ = json.loads(self.proc.stdout.readline())
+            with open(fp, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "a = 10\nb = 2\nc = 30\n")
+
 
 class TestReadExpanderAndOutline(unittest.TestCase):
     def test_concurrent_same_batch_dedup_and_non_overlapping_large_file(self):
@@ -300,6 +363,10 @@ class TestReadExpanderAndOutline(unittest.TestCase):
             self.assertLessEqual(ov["EndLine"] - ov["StartLine"] + 1, 500)
             self.assertGreaterEqual(ov["EndLine"] - ov["StartLine"] + 1, 450)
 
+            # v1.3.0: inverted StartLine > EndLine inside 20m cooldown is swapped and forced to overwrite
+            pre_inv = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "m3", "name": "read_file", "args": {"Path": f_med, "StartLine": 150, "EndLine": 100}}})
+            self.assertEqual(pre_inv["overwrite"], {"StartLine": 100, "EndLine": 150})
+
 
 class TestSyntaxGateAndStopGuard(unittest.TestCase):
     def test_syntax_and_premature_stop_guards(self):
@@ -369,10 +436,20 @@ class TestSyntaxGateAndStopGuard(unittest.TestCase):
 
 
 class TestSafetyAndSessionContext(unittest.TestCase):
-    def test_safety_guard_generic_and_custom_rules(self):
+    def test_safety_guard_generic_hardened_and_custom_rules(self):
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "killall chrome"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'bash -c "pkill -f python"'}}})["decision"], "deny")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~"}}})["decision"], "deny")
-        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git push -f origin main"}}})["decision"], "ask")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~/Desktop/"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~/Desktop/*"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~/Desktop/tmp_sandbox_dir"}}}), {})
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git push -f origin main"}}})["decision"], "force_ask")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git push --force-with-lease origin main"}}})["decision"], "force_ask")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git add config/prod.env.production"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git add .env.example"}}}), {})
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git add ~/.ssh/id_ed25519"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git clean -fdx"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git clean -nd"}}}), {})
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "pytest tests/ -q"}}}), {})
 
         with tempfile.TemporaryDirectory(prefix="agy_turbo_guard_") as td:
@@ -386,20 +463,93 @@ class TestSafetyAndSessionContext(unittest.TestCase):
             r2 = run_hook("safety_guard.py", {"cwd": td, "toolCall": {"args": {"CommandLine": "curl http://localhost:9999/reset"}}})
             self.assertEqual(r2["decision"], "deny")
 
-    def test_session_context_and_repo_index(self):
+    def test_session_context_memory_recovery_and_progress_visibility(self):
         with tempfile.TemporaryDirectory(prefix="agy_turbo_ctx_") as td:
-            os.makedirs(os.path.join(td, "src"))
-            with open(os.path.join(td, "pyproject.toml"), "w", encoding="utf-8") as f:
+            mem_root = os.path.join(td, "mem_root")
+            env_mem = {"PLUGIN_DATA": os.path.join(td, "pdata"), "AGY_TURBO_MEMORY_DIR": mem_root}
+            repo = os.path.join(td, "demo_repo")
+            os.makedirs(os.path.join(repo, "src"))
+            os.makedirs(os.path.join(repo, "docs"))
+            with open(os.path.join(repo, "pyproject.toml"), "w", encoding="utf-8") as f:
                 f.write("[project]\nname='demo'\n")
-            with open(os.path.join(td, "CLAUDE.md"), "w", encoding="utf-8") as f:
+            with open(os.path.join(repo, "CLAUDE.md"), "w", encoding="utf-8") as f:
                 f.write("# Demo\n")
-            with open(os.path.join(td, "src", "service.py"), "w", encoding="utf-8") as f:
+            with open(os.path.join(repo, "docs", "DECISIONS.md"), "w", encoding="utf-8") as f:
+                f.write("HEAD_DECISION_001\n" + ("history line\n" * 400) + "TAIL_LATEST_DECISION_999\n")
+            with open(os.path.join(repo, "src", "service.py"), "w", encoding="utf-8") as f:
                 f.write("class OrderService:\n    def create_order(self): pass\n")
-            out = run_hook("session_context.py", {"workspacePaths": [td], "transcriptPath": "/tmp/antigravity-cli/t.jsonl"}, env_extra={"PLUGIN_DATA": os.path.join(td, "pdata")})
+
+            # 1. SessionStart when memory files don't exist yet injects exact paths + CLAUDE.md + symbol map
+            out = run_hook("session_context.py", {"workspacePaths": [repo], "transcriptPath": "/tmp/antigravity-cli/t.jsonl"}, env_extra=env_mem)
             msg = out["injectSteps"][0]["systemMessage"]["systemMessage"]
             self.assertIn("CLAUDE.md", msg)
             self.assertIn("CLI terminal mode", msg)
             self.assertIn("OrderService", msg)
+            self.assertIn("_global/MEMORY.md", msg)
+            self.assertIn("HEAD_DECISION_001", msg)
+            self.assertIn("TAIL_LATEST_DECISION_999", msg)
+
+            # Extract exact hashed MEMORY.md path and write both global and project memory
+            m = re.search(r"external memory path: `([^`]+MEMORY\.md)`", msg)
+            self.assertIsNotNone(m)
+            proj_mem = m.group(1)
+            os.makedirs(os.path.dirname(proj_mem), exist_ok=True)
+            with open(proj_mem, "w", encoding="utf-8") as f:
+                f.write("- [2026-12-20] PROJECT_FACT_ALPHA\n")
+            os.makedirs(os.path.join(mem_root, "_global"), exist_ok=True)
+            with open(os.path.join(mem_root, "_global", "MEMORY.md"), "w", encoding="utf-8") as f:
+                f.write("- [2026-12-20] GLOBAL_PREF_BETA\n")
+
+            # 2. Fresh SessionStart automatically loads both _global and project MEMORY.md
+            out2 = run_hook("session_context.py", {"workspacePaths": [repo]}, env_extra=env_mem)
+            msg2 = out2["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("PROJECT_FACT_ALPHA", msg2)
+            self.assertIn("GLOBAL_PREF_BETA", msg2)
+
+            # 3. Post-compaction recovery injects once per CHECKPOINT (and skips duplicate CHECKPOINT)
+            art = os.path.join(td, "art")
+            os.makedirs(art)
+            tp = os.path.join(td, "transcript.jsonl")
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "continue"}) + "\n")
+                f.write(json.dumps({"type": "CHECKPOINT", "step_index": 50, "created_at": "2026-12-20T01:00:00Z"}) + "\n")
+            rec1 = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "workspacePaths": [repo], "transcriptPath": tp, "invocationNum": 1}, env_extra=env_mem)
+            rec_txt = rec1["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("[Post-Compaction Memory Recovery]", rec_txt)
+            self.assertIn("GLOBAL_PREF_BETA", rec_txt)
+            self.assertIn("PROJECT_FACT_ALPHA", rec_txt)
+            self.assertIn("TAIL_LATEST_DECISION_999", rec_txt)
+            rec2 = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "workspacePaths": [repo], "transcriptPath": tp, "invocationNum": 2}, env_extra=env_mem)
+            self.assertEqual(rec2, {})
+
+            # 4. 4-round silent progress nudge emits human-readable user_markdown (no raw tool names)
+            with open(tp, "a", encoding="utf-8") as f:
+                for _ in range(4):
+                    f.write(json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "content": "",
+                        "tool_calls": [
+                            {"name": "update_focus", "args": {"focus": "Auditing checkout flow"}},
+                            {"name": "read_file", "args": {"Path": "/tmp/checkout.py"}},
+                        ],
+                    }) + "\n")
+            prog = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "workspacePaths": [repo], "transcriptPath": tp, "invocationNum": 4}, env_extra=env_mem)
+            sm = prog["injectSteps"][0]["systemMessage"]
+            self.assertIn("[Progress Visibility]", sm["systemMessage"])
+            self.assertEqual(sm["metadata"]["user_markdown"], "> Working on: Auditing checkout flow · files: checkout.py")
+
+            # 5. Background /swarm worker (no USER_EXPLICIT + swarm board tool) skips progress nudge
+            tp_worker = os.path.join(td, "worker.jsonl")
+            with open(tp_worker, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "SYSTEM_MESSAGE", "content": "Assigned by swarm"}) + "\n")
+                for _ in range(4):
+                    f.write(json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "content": "",
+                        "tool_calls": [{"name": "read_board", "args": {}}],
+                    }) + "\n")
+            prog_w = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "workspacePaths": [repo], "transcriptPath": tp_worker, "invocationNum": 4}, env_extra=env_mem)
+            self.assertEqual(prog_w, {})
 
 
 class TestOpenSourcePrivacyAudit(unittest.TestCase):

@@ -139,13 +139,15 @@ def load_custom_rules(cwd: str = "") -> dict:
     return merged
 
 
-def check_command(cmd: str, cwd: str = ""):
+def check_command(cmd: str, cwd: str = "", _depth: int = 0):
+    if _depth > 2:
+        return None
     cleaned = strip_heredocs(cmd)
     segments = split_segments(cleaned)
     home = os.path.expanduser("~").rstrip("/")
     protected_roots = {
-        "/", "~", "$HOME", "${HOME}", "/Users", "/home", "/*",
-        home, f"{home}/Desktop",
+        "/", "/Users", "/home", "/*",
+        home, os.path.dirname(home), f"{home}/Desktop",
     }
     custom = load_custom_rules(cwd)
 
@@ -153,6 +155,14 @@ def check_command(cmd: str, cwd: str = ""):
         exe, args = first_exec_token(seg)
         if not exe:
             continue
+
+        # 0. Inspect inline shell wrappers: sh/bash/zsh/dash -c "..."
+        if exe in ("sh", "bash", "zsh", "dash") and "-c" in args:
+            ci = args.index("-c")
+            if ci + 1 < len(args):
+                nested = check_command(args[ci + 1], cwd=cwd, _depth=_depth + 1)
+                if nested:
+                    return nested
 
         # 1. Broad process killall / pkill
         if exe in ("killall", "pkill"):
@@ -162,7 +172,7 @@ def check_command(cmd: str, cwd: str = ""):
                 "Inspect exact PIDs via `ps` first and terminate with `kill <pid>`.",
             )
 
-        # 2. Catastrophic rm -rf on critical roots
+        # 2. Catastrophic rm -rf on critical roots (expand ~/$HOME/${HOME} and strip trailing /*)
         if exe == "rm":
             has_rf = any(
                 a.startswith("-") and not a.startswith("--") and ("r" in a or "R" in a) and "f" in a
@@ -174,14 +184,19 @@ def check_command(cmd: str, cwd: str = ""):
             if has_rf:
                 targets = [a for a in args if not a.startswith("-")]
                 for t in targets:
-                    norm = t.rstrip("/") or "/"
+                    expanded = t.replace("${HOME}", home).replace("$HOME", home)
+                    if expanded == "~" or expanded.startswith("~/"):
+                        expanded = home + expanded[1:]
+                    norm = expanded.rstrip("/") or "/"
+                    if norm.endswith("/*"):
+                        norm = norm[:-2] or "/"
                     if norm in protected_roots:
                         return (
                             "deny",
                             f"Safety guard: `rm -rf` targeting critical root `{t}` is blocked.",
                         )
 
-        # 3. Destructive git operations on main/master + optional protected file staging
+        # 3. Destructive git operations on main/master + secret staging + git clean -fdx
         if exe == "git":
             sub_args = []
             idx = 0
@@ -195,24 +210,48 @@ def check_command(cmd: str, cwd: str = ""):
                 sub = sub_args[0]
                 rest = sub_args[1:]
                 if sub == "push":
-                    has_force = any(a in ("-f", "--force") for a in rest)
+                    has_force = any(
+                        a in ("-f", "--force") or a.startswith("--force-with-lease")
+                        for a in rest
+                    )
                     targets_main = any(
                         a in ("main", "master") or a.endswith(":main") or a.endswith(":master")
                         for a in rest
                     )
                     if has_force and (targets_main or len([a for a in rest if not a.startswith("-")]) <= 1):
                         return (
-                            "ask",
-                            "Detected `git push --force` potentially targeting `main`/`master`; confirm before proceeding.",
+                            "force_ask",
+                            "Detected `git push --force/--force-with-lease` potentially targeting `main`/`master`; confirm before proceeding.",
                         )
-                if sub == "add" and custom["blockedGitAddSuffixes"]:
+                if sub == "add":
                     for a in rest:
+                        if a.startswith("-"):
+                            continue
+                        base_a = a.rsplit("/", 1)[-1].lower()
+                        is_secret_env = base_a.endswith((".env", ".env.local", ".env.prod", ".env.production", ".env.staging"))
+                        is_priv_key = base_a.endswith((".pem", ".key", ".p12", ".pfx")) or base_a in ("id_rsa", "id_ed25519")
+                        if is_secret_env or is_priv_key:
+                            return (
+                                "deny",
+                                f"Safety guard: staging secret or private key file `{a}` into Git is blocked.",
+                            )
                         for sfx in custom["blockedGitAddSuffixes"]:
                             if a.endswith(sfx):
                                 return (
                                     "deny",
                                     f"Safety guard: staging protected runtime file `{a}` is blocked by `.agy-turbo-guard.json`.",
                                 )
+                if sub == "clean":
+                    flags = "".join(a[1:] for a in rest if a.startswith("-") and not a.startswith("--"))
+                    is_dry = "n" in flags or "--dry-run" in rest
+                    has_force = "f" in flags or "--force" in rest
+                    has_dir = "d" in flags
+                    has_ignored = "x" in flags
+                    if not is_dry and has_force and has_dir and has_ignored:
+                        return (
+                            "deny",
+                            "Safety guard: `git clean -fdx` is blocked (deletes untracked configs, secrets, and local data). Run `git clean -nd` first.",
+                        )
 
         # 4. Optional user/project custom regex rules
         if exe not in READONLY_INSPECT_CMDS and custom["denyPatterns"]:
@@ -220,7 +259,7 @@ def check_command(cmd: str, cwd: str = ""):
                 try:
                     if re.search(str(rule["pattern"]), seg, re.I):
                         decision = str(rule.get("decision") or "deny")
-                        if decision not in ("deny", "ask"):
+                        if decision not in ("deny", "ask", "force_ask"):
                             decision = "deny"
                         reason = str(rule.get("reason") or f"Blocked by custom guard rule: {rule['pattern']}")
                         return (decision, reason)

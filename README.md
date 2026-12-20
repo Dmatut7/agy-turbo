@@ -4,11 +4,12 @@
 
 **Zero-dependency performance & reliability plugin for Google Antigravity (Desktop App & `agy` CLI).**
 
-Built with pure Python 3 standard library (`0` npm/pip dependencies). Solves the 4 biggest day-to-day bottlenecks in long agentic coding sessions:
-1. **Serial tool calls & slow code rewrites** (`agy-turbo` eager parallel MCP)
+Built with pure Python 3 standard library (`0` npm/pip dependencies). Solves the 5 biggest day-to-day bottlenecks in long agentic coding sessions:
+1. **Serial tool calls, cross-window MCP blocking & slow rewrites** (`agy-turbo` multi-threaded eager MCP)
 2. **Narrow peephole reads & duplicate parallel file reads** (`read-wide-vision` hook)
-3. **Silent syntax errors & premature stopping** (`syntax-gate` + 0-token `Stop` guard)
-4. **Reinventing existing helpers & catastrophic shell mistakes** (`session-context` symbol map + `safety-guard`)
+3. **Post-compaction amnesia & silent black-box grinding** (external `MEMORY.md` + `CHECKPOINT` auto-recovery + 4-round human-readable progress visibility)
+4. **Silent syntax errors & premature stopping** (`syntax-gate` + 0-token `Stop` guard)
+5. **Reinventing existing helpers & catastrophic shell mistakes** (`session-context` symbol map + hardened `safety-guard`)
 
 ---
 
@@ -28,12 +29,12 @@ Built with pure Python 3 standard library (`0` npm/pip dependencies). Solves the
 
 | Component | Type | What It Does |
 | :--- | :--- | :--- |
-| `mcp/agy_batch_mcp.py` | Eager MCP (`agy-turbo`) | **`batch_search`** (1–12 concurrent `rg`/glob/read-only `git`), **`batch_exec`** (1–10 parallel fast commands, 45s cap, orphan process-group cleanup), **`batch_edit`** (exact-match OR line-range `startLine`+`endLine`+`anchor`/`endAnchor` with safe `±15`-line unique auto-snap & full-file line hints, atomic writes, live syntax check, optional inline `verifyCmd`). |
-| `hooks/read_expander.py` + `outline_injector.py` | `PreToolUse` + `PostToolUse` (`read_file`) + `PreInvocation` | Widens `<=800`-line files to full-file 1-shot reads (`<=36 KB`), caps `>800`-line giant-file windows to `500` lines / `24 KB`, applies a 20-minute cooldown so spot-checks on recently widened files stay compact, deduplicates parallel reads in the same 10s batch (`fcntl.flock`), and queues one-shot symbol outlines for `>800`-line files. |
-| `hooks/syntax_gate.py` | `PostToolUse` (`edit_file`/`write_file`) + `Stop` | Instant `.py`/`.json`/`.sh`/`.js`/`.mjs` syntax validation on edit; 0-token `<35ms` `Stop` guard catches unfinished current-turn `update_steps` or `/goal` `<!-- GOAL_COMPLETE -->` with dirty tracked git files / unchecked `- [ ]` checklist docs, with one-shot dedup per reason signature to prevent nagging loops across shared workspace docs. |
-| `hooks/session_context.py` + `symbol_index.py` | `SessionStart` | Bridges `CLAUDE.md` & architecture docs; injects an incrementally cached, stack-balanced repository symbol map (`<=5.2 KB`). |
-| `hooks/safety_guard.py` | `PreToolUse` (`run_command`) | Blocks `killall`/`pkill` and catastrophic `rm -rf` on critical roots; prompts on `git push --force` to `main`/`master`; extensible via `.agy-turbo-guard.json`. |
-| `rules/AGENTS.md` | Plugin Rules | Concise execution guidelines for parallel batching, layered fast tests, pipelining behind background subagents, and context hygiene. |
+| `mcp/agy_batch_mcp.py` | Eager MCP (`agy-turbo` v1.3.0) | **Concurrent multi-threaded JSON-RPC dispatch** (`ThreadPoolExecutor` + write/edit locks, no head-of-line blocking across concurrent calls): **`batch_search`** (1–12 concurrent `rg`/glob/read-only `git`), **`batch_exec`** (1–10 parallel fast commands, 45s cap, orphan process-group cleanup), **`batch_edit`** (exact-match with closest-line hints OR line-range `startLine`+`endLine`+`anchor`/`endAnchor` with safe `±15`-line unique auto-snap, mode-preserving atomic writes, live syntax check, optional inline `verifyCmd`). |
+| `hooks/memory_store.py` + `session_context.py` + `symbol_index.py` | `SessionStart` | **External Auto-Memory** outside Git (`~/.gemini/config/memory/<repo>-<hash>/MEMORY.md` `<=200L` + cross-project `_global/MEMORY.md` `<=80L`), debounced consolidation nudges (`>150L` or `>=24h`), `head+tail` clipping for large decision docs, `CLAUDE.md` bridging, and an incrementally cached repository symbol map (`<=5.2 KB`). |
+| `hooks/read_expander.py` + `outline_injector.py` | `PreToolUse` + `PostToolUse` (`read_file`) + `PreInvocation` | Widens `<=800L` files to full 1-shot reads (`<=36 KB`), caps `>800L` windows to `500L/24 KB`, 20-minute cooldown (with inverted-range swap fix), atomic `fcntl.flock` parallel dedup, one-shot `>800L` symbol outlines, **post-compaction memory auto-recovery** (once per `CHECKPOINT`), and **4-round anti-black-box progress visibility** (human-readable inline status, automatically skips background `/swarm` workers). |
+| `hooks/syntax_gate.py` | `PostToolUse` (`edit_file`/`write_file`) + `Stop` | Instant `.py`/`.json`/`.sh`/`.js`/`.mjs` syntax validation on edit; 0-token `<35ms` `Stop` guard catches unfinished current-turn `update_steps` or `/goal` `<!-- GOAL_COMPLETE -->` with dirty tracked git files / unchecked `- [ ]` checklist docs, with one-shot dedup per reason signature. |
+| `hooks/safety_guard.py` | `PreToolUse` (`run_command`) | Blocks `killall`/`pkill` (including inside `sh`/`bash`/`zsh -c "..."`), catastrophic `rm -rf` on critical roots (expanding `~`/`$HOME` and trailing `/*`), `git add` of `.env`/private keys, and `git clean -fdx`; gates `git push --force`/`--force-with-lease` on `main`/`master` with `force_ask`; extensible via `.agy-turbo-guard.json`. |
+| `rules/AGENTS.md` | Plugin Rules | Concise execution guidelines for parallel batching (banning serial `sed`/`cat` code peeking), transparent progress updates, external Auto-Memory, layered fast tests, and pipelining behind background subagents. |
 
 ---
 

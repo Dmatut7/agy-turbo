@@ -343,6 +343,10 @@ def handle_pre_tool_use(payload: dict) -> None:
 
     orig_start = parse_int(args.get("StartLine") or args.get("startLine"))
     orig_end = parse_int(args.get("EndLine") or args.get("endLine"))
+    swapped_range = False
+    if orig_start is not None and orig_end is not None and orig_start > orig_end:
+        orig_start, orig_end = orig_end, orig_start
+        swapped_range = True
     has_explicit_range = not (orig_start is None and orig_end is None)
 
     req_start = max(1, min(orig_start or 1, total_lines))
@@ -382,14 +386,14 @@ def handle_pre_tool_use(payload: dict) -> None:
         max_bound = min([total_lines] + [a - 1 for a, b in existing_ranges if a > eff_end])
 
         if not has_explicit_range or skip_widen:
-            if eff_start != req_start or eff_end != req_end:
+            if swapped_range or eff_start != req_start or eff_end != req_end:
                 return ("overwrite", (eff_start, eff_end), (eff_start, eff_end))
             return ("keep", (req_start, req_end), None)
 
         widened = compute_widened_range(line_bytes, eff_start, eff_end, min_line=min_bound, max_line=max_bound)
         if widened:
             return ("overwrite", widened, widened)
-        if eff_start != req_start or eff_end != req_end:
+        if swapped_range or eff_start != req_start or eff_end != req_end:
             return ("overwrite", (eff_start, eff_end), (eff_start, eff_end))
         return ("keep", (req_start, req_end), None)
 

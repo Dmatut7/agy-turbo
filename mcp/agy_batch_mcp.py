@@ -11,6 +11,7 @@ Supports both newline-delimited JSON-RPC 2.0 and LSP Content-Length framing over
 """
 
 import concurrent.futures
+import difflib
 import json
 import os
 import shlex
@@ -18,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 MCP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -39,8 +41,10 @@ except Exception:
 
 
 SERVER_NAME = "agy-turbo"
-SERVER_VERSION = "1.2.0"
+SERVER_VERSION = "1.3.0"
 ANCHOR_SNAP_WINDOW = 15
+_WRITE_LOCK = threading.Lock()
+_EDIT_LOCK = threading.Lock()
 
 
 def _find_bin(name: str, fallbacks=()) -> str:
@@ -499,6 +503,34 @@ def _resolve_anchor_line(lines: list, total: int, req_line: int, needle: str, al
     return None, False, all_hits
 
 
+def _closest_line_hints(text: str, target: str) -> str:
+    """Strictly read-only diagnostic hint for target_not_found (never modifies file)."""
+    first = next((ln.strip() for ln in target.splitlines() if ln.strip()), "")
+    if len(first) < 4 or len(text) > 250000:
+        return ""
+    lines = text.splitlines()
+    if len(lines) > 4000:
+        return ""
+    scored = []
+    for lno, raw in enumerate(lines, 1):
+        cand = raw.strip()
+        if not cand:
+            continue
+        if first in cand:
+            scored.append((1.0, lno, cand))
+            continue
+        if abs(len(cand) - len(first)) > max(40, len(first)):
+            continue
+        ratio = difflib.SequenceMatcher(None, first, cand).ratio()
+        if ratio >= 0.58:
+            scored.append((ratio, lno, cand))
+    if not scored:
+        return ""
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    top = ", ".join(f"L{lno} {cand[:70]!r}" for _, lno, cand in scored[:2])
+    return f" (closest: {top})"
+
+
 def _apply_file_ops(orig: str, ops: list):
     """Apply line-range anchor ops (reverse order) and/or exact-match ops atomically.
     Returns (new_text, applied_count, errors_list, snap_notes).
@@ -610,7 +642,7 @@ def _apply_file_ops(orig: str, ops: list):
     for op_i, tgt, rep, rep_all in text_ops:
         cnt = new_text.count(tgt)
         if cnt == 0:
-            errors.append(f"op#{op_i}: target not found")
+            errors.append(f"op#{op_i}: target not found{_closest_line_hints(new_text, tgt)}")
             continue
         if cnt > 1 and not rep_all:
             match_lines = []
@@ -642,55 +674,61 @@ def handle_batch_edit(args: dict) -> str:
     ok_count = 0
     syn_errors = 0
 
-    for idx, item in enumerate(edits, 1):
-        path = str(item.get("path") or "").strip()
-        if not path or not os.path.isabs(path):
-            reports.append(f"[{idx}] FAIL {path!r}: path must be absolute")
-            continue
-        if not os.path.isfile(path):
-            reports.append(f"[{idx}] FAIL {path}: file does not exist")
-            continue
-
-        ops = item.get("replacements")
-        if not isinstance(ops, list) or not ops:
-            if "replacement" not in item or ("target" not in item and "startLine" not in item):
-                reports.append(f"[{idx}] FAIL {path}: provide target+replacement, startLine+endLine+anchor+replacement, or replacements[]")
+    with _EDIT_LOCK:
+        for idx, item in enumerate(edits, 1):
+            path = str(item.get("path") or "").strip()
+            if not path or not os.path.isabs(path):
+                reports.append(f"[{idx}] FAIL {path!r}: path must be absolute")
                 continue
-            single = {"replacement": item["replacement"]}
-            for k in ("target", "replaceAll", "startLine", "endLine", "anchor", "endAnchor"):
-                if k in item:
-                    single[k] = item[k]
-            ops = [single]
+            if not os.path.isfile(path):
+                reports.append(f"[{idx}] FAIL {path}: file does not exist")
+                continue
 
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                orig = f.read()
-        except Exception as e:
-            reports.append(f"[{idx}] FAIL {path}: read error: {e}")
-            continue
+            ops = item.get("replacements")
+            if not isinstance(ops, list) or not ops:
+                if "replacement" not in item or ("target" not in item and "startLine" not in item):
+                    reports.append(f"[{idx}] FAIL {path}: provide target+replacement, startLine+endLine+anchor+replacement, or replacements[]")
+                    continue
+                single = {"replacement": item["replacement"]}
+                for k in ("target", "replaceAll", "startLine", "endLine", "anchor", "endAnchor"):
+                    if k in item:
+                        single[k] = item[k]
+                ops = [single]
 
-        new_text, applied, errors, snap_notes = _apply_file_ops(orig, ops)
-        if errors:
-            reports.append(f"[{idx}] FAIL {path} (0 changes applied): " + "; ".join(errors))
-            continue
+            try:
+                orig_mode = os.stat(path).st_mode
+                with open(path, "r", encoding="utf-8") as f:
+                    orig = f.read()
+            except Exception as e:
+                reports.append(f"[{idx}] FAIL {path}: read error: {e}")
+                continue
 
-        try:
-            tmp = f"{path}.{os.getpid()}.agy_turbo.tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                f.write(new_text)
-            os.replace(tmp, path)
-        except Exception as e:
-            reports.append(f"[{idx}] FAIL {path}: write error: {e}")
-            continue
+            new_text, applied, errors, snap_notes = _apply_file_ops(orig, ops)
+            if errors:
+                reports.append(f"[{idx}] FAIL {path} (0 changes applied): " + "; ".join(errors))
+                continue
 
-        ok_count += 1
-        delta_lines = new_text.count("\n") - orig.count("\n")
-        syn_err = syntax_check_file(path)
-        if syn_err:
-            syn_errors += 1
-        syn_note = f" | SYNTAX ERROR: {syn_err}" if syn_err else " | syntax OK"
-        snap_tag = f" [snapped {','.join(snap_notes[:4])}]" if snap_notes else ""
-        reports.append(f"[{idx}] OK {path} ({applied} edit(s), lines {delta_lines:+d}){snap_tag}{syn_note}")
+            try:
+                tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.agy_turbo.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(new_text)
+                try:
+                    os.chmod(tmp, orig_mode)
+                except OSError:
+                    pass
+                os.replace(tmp, path)
+            except Exception as e:
+                reports.append(f"[{idx}] FAIL {path}: write error: {e}")
+                continue
+
+            ok_count += 1
+            delta_lines = new_text.count("\n") - orig.count("\n")
+            syn_err = syntax_check_file(path)
+            if syn_err:
+                syn_errors += 1
+            syn_note = f" | SYNTAX ERROR: {syn_err}" if syn_err else " | syntax OK"
+            snap_tag = f" [snapped {','.join(snap_notes[:4])}]" if snap_notes else ""
+            reports.append(f"[{idx}] OK {path} ({applied} edit(s), lines {delta_lines:+d}){snap_tag}{syn_note}")
 
     ms = (time.perf_counter() - t0) * 1000
     header = f"[batch_edit: {ok_count}/{len(edits)} files updated in {ms:.0f}ms]"
@@ -715,12 +753,13 @@ def handle_batch_edit(args: dict) -> str:
 def write_message(msg: dict, use_content_length: bool) -> None:
     raw = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     out = sys.stdout.buffer
-    if use_content_length:
-        header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
-        out.write(header + raw)
-    else:
-        out.write(raw + b"\n")
-    out.flush()
+    with _WRITE_LOCK:
+        if use_content_length:
+            header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+            out.write(header + raw)
+        else:
+            out.write(raw + b"\n")
+        out.flush()
 
 
 def read_message(buf_in):
@@ -813,18 +852,34 @@ def dispatch(req: dict):
     return None
 
 
-def main() -> None:
-    buf_in = sys.stdin.buffer
-    while True:
-        try:
-            req, use_cl = read_message(buf_in)
-        except Exception:
-            continue
-        if req is None:
-            break
+def _handle_and_reply(req: dict, use_cl: bool) -> None:
+    try:
         resp = dispatch(req)
         if resp is not None:
             write_message(resp, use_cl)
+    except Exception as e:
+        req_id = req.get("id")
+        if req_id is not None:
+            write_message(
+                {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": f"Internal error: {e}"}},
+                use_cl,
+            )
+
+
+def main() -> None:
+    buf_in = sys.stdin.buffer
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        while True:
+            try:
+                req, use_cl = read_message(buf_in)
+            except Exception:
+                continue
+            if req is None:
+                break
+            if req.get("method") == "tools/call":
+                pool.submit(_handle_and_reply, req, use_cl)
+            else:
+                _handle_and_reply(req, use_cl)
 
 
 if __name__ == "__main__":
