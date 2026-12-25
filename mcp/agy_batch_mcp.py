@@ -85,7 +85,7 @@ def syntax_check_file(path: str):
 
 
 SERVER_NAME = "agy-turbo"
-SERVER_VERSION = "1.7.0"
+SERVER_VERSION = "1.7.1"
 ANCHOR_SNAP_WINDOW = 15
 _WRITE_LOCK = threading.Lock()
 _EDIT_LOCK = threading.Lock()

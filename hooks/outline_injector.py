@@ -3,7 +3,7 @@
 1. Post-compaction persistent two-tier memory recovery (once per CHECKPOINT).
 2. Turn-start (invocationNum==0) cross-window & subagent memory index sync (only when fingerprint changed or missing).
 3. Queued big-file (>800L) symbol outlines (from read_expander.py).
-4. Anti-black-box progress nudge every 4 silent consecutive tool rounds (human-readable inline status; skips background /swarm workers).
+4. Anti-black-box progress nudge every 4 silent consecutive tool rounds (human-readable inline status; skips all headless subagents & /swarm workers).
 5. Periodic MEMORY.md index consolidation nudge on turn start (>150 lines or >=24h stale, debounced 6h).
 """
 
@@ -74,22 +74,16 @@ def _clean_arg_str(val) -> str:
     return " ".join(s.split())
 
 
-def _is_swarm_worker(transcript_path: str, tail_raw: bytes) -> bool:
-    """Detect background /swarm workers (report to board, never directly to user chat pane)."""
-    if not tail_raw:
-        return False
-    if (
-        b'"read_board"' not in tail_raw
-        and b'"post_message"' not in tail_raw
-        and b'"swarm_wait"' not in tail_raw
-    ):
-        return False
+def _is_background_agent(transcript_path: str, tail_raw: bytes) -> bool:
+    """Return True for headless subagents and /swarm workers (no human USER_INPUT / USER_EXPLICIT)."""
     if not transcript_path or not os.path.isfile(transcript_path):
+        return False
+    if tail_raw and (b'"USER_EXPLICIT"' in tail_raw or b'"USER_INPUT"' in tail_raw):
         return False
     try:
         with open(transcript_path, "rb") as f:
             head = f.read(32768)
-        return b'"USER_EXPLICIT"' not in head
+        return b'"USER_EXPLICIT"' not in head and b'"USER_INPUT"' not in head
     except OSError:
         return False
 
@@ -286,7 +280,7 @@ def _collect_progress_nudge(payload: dict, tail_raw: bytes, transcript_path: str
     inv = payload.get("invocationNum")
     if not isinstance(inv, int) or inv < PROGRESS_INTERVAL_ROUNDS or inv % PROGRESS_INTERVAL_ROUNDS != 0:
         return "", ""
-    if _is_swarm_worker(transcript_path, tail_raw):
+    if _is_background_agent(transcript_path, tail_raw):
         return "", ""
     is_silent, human_line = _silent_progress_summary(tail_raw)
     if not is_silent:

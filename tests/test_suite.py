@@ -64,7 +64,7 @@ class TestMCPServer(unittest.TestCase):
     def test_initialize_and_tools_list(self):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-turbo")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.1")
         names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["batch_search", "batch_exec", "batch_edit"])
 
@@ -970,7 +970,7 @@ class TestSafetyAndSessionContext(unittest.TestCase):
             self.assertIn("[Progress Visibility]", sm["systemMessage"])
             self.assertEqual(sm["metadata"]["user_markdown"], "> Working on: Auditing checkout flow · files: checkout.py")
 
-            # 5. Background /swarm worker (no USER_EXPLICIT + swarm board tool) skips progress nudge
+            # 5. Background /swarm worker AND normal invoke_subagent (no USER_EXPLICIT/USER_INPUT) skip progress nudge
             tp_worker = os.path.join(td, "worker.jsonl")
             with open(tp_worker, "w", encoding="utf-8") as f:
                 f.write(json.dumps({"type": "SYSTEM_MESSAGE", "content": "Assigned by swarm"}) + "\n")
@@ -982,6 +982,18 @@ class TestSafetyAndSessionContext(unittest.TestCase):
                     }) + "\n")
             prog_w = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "workspacePaths": [repo], "transcriptPath": tp_worker, "invocationNum": 4}, env_extra=env_mem)
             self.assertEqual(prog_w, {})
+
+            tp_sub = os.path.join(td, "subagent.jsonl")
+            with open(tp_sub, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "SYSTEM_MESSAGE", "source": "SYSTEM_SDK", "content": "Audit codebase"}) + "\n")
+                for _ in range(4):
+                    f.write(json.dumps({
+                        "type": "PLANNER_RESPONSE",
+                        "content": "",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "/tmp/app.py"}}],
+                    }) + "\n")
+            prog_sub = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "workspacePaths": [repo], "transcriptPath": tp_sub, "invocationNum": 4}, env_extra=env_mem)
+            self.assertEqual(prog_sub, {})
 
             # 6. Pre-existing long-lived window on a repo WITHOUT MEMORY.md yet receives exact directory hint on turn-0 / compaction
             repo_fresh = os.path.join(td, "legacy_open_repo")
