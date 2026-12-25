@@ -40,13 +40,49 @@ def strip_heredocs(cmd: str) -> str:
     return "\n".join(out)
 
 
-def split_segments(cmd: str):
-    """Split shell command into top-level segments outside quotes."""
+def _consume_balanced_parens(s: str, open_idx: int) -> tuple:
+    """Given s[open_idx] == '(', return (inner_text, next_idx_after_close_paren) honoring inner quotes/escapes."""
+    n = len(s)
+    j = open_idx + 1
+    depth = 1
+    in_s = in_d = esc = False
+    while j < n:
+        c = s[j]
+        if esc:
+            esc = False
+            j += 1
+            continue
+        if c == "\\" and not in_s:
+            esc = True
+            j += 1
+            continue
+        if c == "'" and not in_d:
+            in_s = not in_s
+            j += 1
+            continue
+        if c == '"' and not in_s:
+            in_d = not in_d
+            j += 1
+            continue
+        if not in_s and not in_d:
+            if c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    return s[open_idx + 1 : j], j + 1
+        j += 1
+    return s[open_idx + 1 :], n
+
+
+def split_segments(cmd: str, _depth: int = 0):
+    """Split shell command into top-level segments outside quotes, keeping outer commands intact across $(...)/<(...)."""
+    if _depth > 4:
+        return [cmd.strip()] if cmd.strip() else []
     segments = []
+    extra = []
     buf = []
-    in_s = False
-    in_d = False
-    esc = False
+    in_s = in_d = esc = False
     i = 0
     n = len(cmd)
     while i < n:
@@ -66,12 +102,55 @@ def split_segments(cmd: str):
             buf.append(ch)
             i += 1
             continue
+        if not in_s:
+            if cmd[i : i + 3] == "$((":
+                inner, next_i = _consume_balanced_parens(cmd, i + 1)
+                buf.append("0")
+                if "$(" in inner or "`" in inner:
+                    extra.extend(split_segments(inner, _depth + 1))
+                i = next_i
+                continue
+            if cmd[i : i + 2] == "$(":
+                inner, next_i = _consume_balanced_parens(cmd, i + 1)
+                buf.append("__SUB__")
+                if inner.strip():
+                    extra.extend(split_segments(inner, _depth + 1))
+                i = next_i
+                continue
+            if ch == "`":
+                j = i + 1
+                b_esc = False
+                while j < n:
+                    if b_esc:
+                        b_esc = False
+                        j += 1
+                        continue
+                    if cmd[j] == "\\":
+                        b_esc = True
+                        j += 1
+                        continue
+                    if cmd[j] == "`":
+                        break
+                    j += 1
+                inner = cmd[i + 1 : j]
+                buf.append("__SUB__")
+                if inner.strip():
+                    extra.extend(split_segments(inner, _depth + 1))
+                i = j + 1 if j < n else n
+                continue
         if ch == '"' and not in_s:
             in_d = not in_d
             buf.append(ch)
             i += 1
             continue
         if not in_s and not in_d:
+            if cmd[i : i + 2] in ("<(", ">("):
+                inner, next_i = _consume_balanced_parens(cmd, i + 1)
+                buf.append("__SUB__")
+                if inner.strip():
+                    extra.extend(split_segments(inner, _depth + 1))
+                i = next_i
+                continue
             if ch in (";", "\n") or cmd[i : i + 2] in ("&&", "||"):
                 seg = "".join(buf).strip()
                 if seg:
@@ -79,7 +158,7 @@ def split_segments(cmd: str):
                 buf = []
                 i += 2 if cmd[i : i + 2] in ("&&", "||") else 1
                 continue
-            if ch == "|":
+            if ch in ("|", "(", ")"):
                 seg = "".join(buf).strip()
                 if seg:
                     segments.append(seg)
@@ -91,11 +170,12 @@ def split_segments(cmd: str):
     seg = "".join(buf).strip()
     if seg:
         segments.append(seg)
+    segments.extend(extra)
     return segments
 
 
 def first_exec_token(seg: str):
-    """Return (executable_basename, args_list) skipping leading VAR=val and sudo/env/nohup."""
+    """Return (executable_basename, args_list) skipping leading grouping/VAR=val and sudo/env/nohup."""
     try:
         tokens = shlex.split(seg, comments=True)
     except ValueError:
@@ -103,11 +183,14 @@ def first_exec_token(seg: str):
     i = 0
     while i < len(tokens):
         t = tokens[i]
+        if t in ("{", "}", "!"):
+            i += 1
+            continue
         if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
             i += 1
             continue
         base = t.rsplit("/", 1)[-1]
-        if base in ("sudo", "env", "nohup", "time", "exec", "command"):
+        if base in ("sudo", "env", "nohup", "time", "exec", "command", "nice"):
             i += 1
             continue
         return base, tokens[i + 1 :]
@@ -196,19 +279,86 @@ def check_command(cmd: str, cwd: str = "", _depth: int = 0):
                             f"Safety guard: `rm -rf` targeting critical root `{t}` is blocked.",
                         )
 
-        # 3. Destructive git operations on main/master + secret staging + git clean -fdx
+        # 3. Destructive git operations on main/master + anti-cheat hook bypass + secret staging + git clean -fdx
         if exe == "git":
+            git_no_arg_opts = {
+                "--no-pager", "-p", "--paginate", "--no-replace-objects", "--bare",
+                "--literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs",
+                "--icase-pathspecs", "--no-optional-locks", "--no-lazy-fetch",
+                "--no-advice", "--exec-path",
+            }
+            git_val_opts = ("--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env")
+            git_cfg_entries = []
             sub_args = []
             idx = 0
             while idx < len(args):
-                if args[idx] in ("-C", "-c", "--git-dir", "--work-tree") and idx + 1 < len(args):
-                    idx += 2
-                    continue
-                sub_args.append(args[idx])
+                a = args[idx]
+                if not sub_args:
+                    if a in git_no_arg_opts or a.startswith("--exec-path="):
+                        idx += 1
+                        continue
+                    if a in ("-C", "-c") and idx + 1 < len(args):
+                        if a == "-c":
+                            git_cfg_entries.append(args[idx + 1])
+                        idx += 2
+                        continue
+                    if (a.startswith("-C") or a.startswith("-c")) and len(a) > 2:
+                        if a.startswith("-c"):
+                            git_cfg_entries.append(a[2:])
+                        idx += 1
+                        continue
+                    if a in git_val_opts and idx + 1 < len(args):
+                        if a == "--config-env":
+                            git_cfg_entries.append(args[idx + 1])
+                        idx += 2
+                        continue
+                    if any(a.startswith(opt + "=") for opt in git_val_opts):
+                        if a.startswith("--config-env="):
+                            git_cfg_entries.append(a.split("=", 1)[1])
+                        idx += 1
+                        continue
+                sub_args.append(a)
                 idx += 1
             if sub_args:
                 sub = sub_args[0]
                 rest = sub_args[1:]
+                if sub in ("commit", "push", "merge"):
+                    has_no_verify = any("core.hookspath" in cfg.lower() for cfg in git_cfg_entries)
+                    arg_opts = {
+                        "--message", "--file", "--reuse-message", "--reedit-message",
+                        "--fixup", "--squash", "--author", "--date", "--template",
+                        "--cleanup", "--pathspec-from-file", "--repo",
+                    }
+                    skip_next = False
+                    for tok in rest:
+                        if has_no_verify:
+                            break
+                        if skip_next:
+                            skip_next = False
+                            continue
+                        if tok == "--":
+                            break
+                        if tok == "--no-verify":
+                            has_no_verify = True
+                            break
+                        if tok in arg_opts:
+                            skip_next = True
+                            continue
+                        if sub == "commit" and tok.startswith("-") and not tok.startswith("--") and len(tok) > 1:
+                            chars = tok[1:]
+                            for ci, ch in enumerate(chars):
+                                if ch in ("m", "F", "C", "c", "t"):
+                                    if ci == len(chars) - 1:
+                                        skip_next = True
+                                    break
+                                if ch == "n":
+                                    has_no_verify = True
+                                    break
+                    if has_no_verify:
+                        return (
+                            "deny",
+                            f"Anti-cheat guard: `git {sub} --no-verify` (or `-n` / `core.hooksPath`) is blocked. Fix failing checks instead of bypassing verification hooks.",
+                        )
                 if sub == "push":
                     has_force = any(
                         a in ("-f", "--force") or a.startswith("--force-with-lease")

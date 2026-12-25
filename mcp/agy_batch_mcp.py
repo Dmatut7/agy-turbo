@@ -12,6 +12,7 @@ Supports both newline-delimited JSON-RPC 2.0 and LSP Content-Length framing over
 
 import concurrent.futures
 import difflib
+import importlib
 import json
 import os
 import shlex
@@ -27,21 +28,64 @@ HOOKS_DIR = os.path.normpath(os.path.join(MCP_DIR, "..", "hooks"))
 if HOOKS_DIR not in sys.path:
     sys.path.insert(0, HOOKS_DIR)
 
-try:
-    from safety_guard import check_command as safety_check_command
-except Exception:
-    def safety_check_command(_cmd, cwd=""):
-        return None
+_HOOK_LOCK = threading.Lock()
+_SG_MOD = None
+_SG_MTIME = 0.0
+_SY_MOD = None
+_SY_MTIME = 0.0
 
-try:
-    from syntax_gate import check_syntax as syntax_check_file
-except Exception:
-    def syntax_check_file(_path):
+
+def safety_check_command(cmd: str, cwd: str = ""):
+    global _SG_MOD, _SG_MTIME
+    fp = os.path.join(HOOKS_DIR, "safety_guard.py")
+    try:
+        mt = os.path.getmtime(fp)
+    except OSError:
         return None
+    with _HOOK_LOCK:
+        if _SG_MOD is None or mt != _SG_MTIME:
+            try:
+                if _SG_MOD is None:
+                    import safety_guard as _m
+                    _SG_MOD = _m
+                else:
+                    _SG_MOD = importlib.reload(_SG_MOD)
+                _SG_MTIME = mt
+            except Exception:
+                return None
+        fn = getattr(_SG_MOD, "check_command", None)
+    if not fn:
+        return None
+    try:
+        return fn(cmd, cwd=cwd)
+    except TypeError:
+        return fn(cmd)
+
+
+def syntax_check_file(path: str):
+    global _SY_MOD, _SY_MTIME
+    fp = os.path.join(HOOKS_DIR, "syntax_gate.py")
+    try:
+        mt = os.path.getmtime(fp)
+    except OSError:
+        return None
+    with _HOOK_LOCK:
+        if _SY_MOD is None or mt != _SY_MTIME:
+            try:
+                if _SY_MOD is None:
+                    import syntax_gate as _m
+                    _SY_MOD = _m
+                else:
+                    _SY_MOD = importlib.reload(_SY_MOD)
+                _SY_MTIME = mt
+            except Exception:
+                return None
+        fn = getattr(_SY_MOD, "check_syntax", None)
+    return fn(path) if fn else None
 
 
 SERVER_NAME = "agy-turbo"
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.7.0"
 ANCHOR_SNAP_WINDOW = 15
 _WRITE_LOCK = threading.Lock()
 _EDIT_LOCK = threading.Lock()

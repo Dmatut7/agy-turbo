@@ -1,14 +1,14 @@
 {
   "name": "agy-turbo",
   "displayName": "AGY Turbo",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "author": {
     "name": "Dmatut7",
     "url": "https://github.com/Dmatut7"
   },
   "homepage": "https://github.com/Dmatut7/agy-turbo",
   "repository": "https://github.com/Dmatut7/agy-turbo",
-  "description": "Zero-dependency performance, two-tier unlimited memory, and reliability plugin for Google Antigravity: concurrent batch search/exec/edit, two-tier MEMORY.md index + unlimited topic files with subagent/cross-window hot-sync & post-compaction recovery, anti-black-box progress visibility, wide-vision deduplicated file reading, instant syntax gating, and hardened safety guards.",
+  "description": "Zero-dependency performance, two-tier unlimited memory, and zero-trust completion plugin for Google Antigravity: concurrent batch search/exec/edit, two-tier MEMORY.md index + unlimited topic files with hot-sync & post-compaction recovery, anti-black-box progress visibility, wide-vision deduplicated reading, instant syntax & trailing-edit verification gates, and hardened safety guards.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Search across the repo in one parallel batch and map all public APIs before editing",

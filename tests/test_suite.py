@@ -64,7 +64,7 @@ class TestMCPServer(unittest.TestCase):
     def test_initialize_and_tools_list(self):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-turbo")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.7.0")
         names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["batch_search", "batch_exec", "batch_edit"])
 
@@ -664,15 +664,179 @@ class TestSyntaxGateAndStopGuard(unittest.TestCase):
             out_q = run_hook("syntax_gate.py", {"hookEventName": "Stop", "artifactDirectoryPath": art, "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False, "transcriptPath": tp, "lastUserInput": "Refactor billing"})
             self.assertEqual(out_q["decision"], "allow")
 
+    def test_v170_trailing_unverified_code_edit_stop_gate(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_v170_ver_") as td:
+            art = os.path.join(td, "art")
+            tdir = os.path.join(td, "logs")
+            os.makedirs(tdir)
+            tp = os.path.join(tdir, "transcript.jsonl")
+            tpf = os.path.join(tdir, "transcript_full.jsonl")
+            # Resolve realpath on code_p while passing symlinked `td` as cwd to verify macOS /var/folders <-> /private/var/folders handling
+            code_p = os.path.realpath(os.path.join(td, "service.py"))
+            code_p2 = os.path.realpath(os.path.join(td, "helper.py"))
+            doc_p = os.path.join(td, "NOTES.md")
+            with open(tp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "fix bug"}) + "\n")
+
+            def call_stop(user_txt="Fix login handler"):
+                return run_hook("syntax_gate.py", {
+                    "hookEventName": "Stop",
+                    "artifactDirectoryPath": art,
+                    "cwd": td,
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                    "transcriptPath": tp,
+                    "lastUserInput": user_txt,
+                })
+
+            # 1. Pure Q&A, Markdown-only edit, ad-hoc /tmp scratch script, OR parallel failed code edit -> allow (0 extra turns)
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in [
+                    {"type": "USER_INPUT", "step_index": 10, "content": "<USER_REQUEST>\nUpdate docs\n</USER_REQUEST>"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [
+                        {"name": "write_file", "args": {"Path": doc_p}},
+                        {"name": "write_file", "args": {"Path": "/tmp/ad_hoc_probe.py"}},
+                        {"name": "edit_file", "args": {"Path": code_p}},
+                    ]},
+                    {"type": "GENERIC", "status": "DONE", "content": "Created file."},
+                    {"type": "GENERIC", "status": "DONE", "content": "Created file."},
+                    {"type": "GENERIC", "status": "ERROR", "content": "Encountered error in step execution: target content not found"},
+                    {"type": "PLANNER_RESPONSE", "content": "Updated docs."},
+                ]:
+                    f.write(json.dumps(row) + "\n")
+            self.assertEqual(call_stop("Update docs")["decision"], "allow")
+
+            # 2. Authentic single-replacement edit_file + parallel read_file error, followed only by housekeeping (git/ps/lsof/gh/subshell)
+            #    AND reply containing negated '不需要你' + user prompt containing '只读接口' + read-only research subagent -> STILL BLOCKED!
+            rows_unver = [
+                {"type": "USER_INPUT", "step_index": 20, "content": "<USER_REQUEST>\n实现一个只读报表导出接口\n</USER_REQUEST>"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": code_p}},
+                    {"name": "read_file", "args": {"Path": os.path.join(td, "missing.py")}},
+                ]},
+                {"type": "GENERIC", "status": "DONE", "content": f"Made 1 replacement in {code_p} starting at line 1 (+2/-1 lines)."},
+                {"type": "GENERIC", "status": "ERROR", "content": "Encountered error in tool execution: file not found"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": '(cd /tmp && FOO="a b" git status) && diff -u <(sort a.txt) <(sort b.txt) && ps aux | grep py && gh pr status && git commit -m "fix; run pytest && deploy"'}},
+                    {"name": "invoke_subagent", "args": {"TypeName": "research", "Role": "Diff Reviewer", "Prompt": "Review diff"}},
+                ]},
+                {"type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n\nCommand output:\n[main abc1234] fix"},
+                {"type": "GENERIC", "status": "DONE", "content": 'Created the following subagent:\n{"conversationId": "sub-1"}'},
+                {"type": "PLANNER_RESPONSE", "content": "已完成开发并提交，不需要你手动修改任何配置。"},
+            ]
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in rows_unver:
+                    f.write(json.dumps(row) + "\n")
+            res_block = call_stop("实现一个只读报表导出接口")
+            self.assertEqual(res_block["decision"], "continue")
+            self.assertIn("service.py", res_block["reason"])
+
+            # 3. Repeating exact same turn signature (even if leading lines shift in >512KB tail) -> 1-shot dedup allows
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in [{"type": "GENERIC", "content": "older"}] * 3 + rows_unver:
+                    f.write(json.dumps(row) + "\n")
+            self.assertEqual(call_stop("实现一个只读报表导出接口")["decision"], "allow")
+
+            # 4. Async background run_command (`status="RUNNING"`) whose SYSTEM_MESSAGE later reports `exit 1` -> BLOCKED!
+            #    Then when background task finishes with `exit 0` -> ALLOWED!
+            bg_rows_fail = [
+                {"type": "USER_INPUT", "step_index": 30, "content": "Run full suite"},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": code_p}}]},
+                {"type": "GENERIC", "status": "DONE", "content": f"Made 1 replacement in {code_p} starting at line 3 (+1/-1 lines)."},
+                {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -n auto"}}]},
+                {"type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task with task id: conv/task-743\nTask Description: pytest"},
+                {"type": "SYSTEM_MESSAGE", "content": 'Task id "conv/task-743" finished with result:\nDuration: 32s\nCommand exited with code 1.\n\nCommand output:\n1 failed'},
+                {"type": "PLANNER_RESPONSE", "content": "Background tests ran."},
+            ]
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in bg_rows_fail:
+                    f.write(json.dumps(row) + "\n")
+            self.assertEqual(call_stop("Run full suite")["decision"], "continue")
+
+            bg_rows_ok = list(bg_rows_fail)
+            bg_rows_ok[0] = {"type": "USER_INPUT", "step_index": 31, "content": "Run full suite pass"}
+            bg_rows_ok[5] = {"type": "SYSTEM_MESSAGE", "content": 'Task id "conv/task-743" finished with result:\nDuration: 28s\nCommand exited with code 0.\n\nCommand output:\n42 passed'}
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in bg_rows_ok:
+                    f.write(json.dumps(row) + "\n")
+            self.assertEqual(call_stop("Run full suite pass")["decision"], "allow")
+
+            # 5. Earlier edit_file(service.py) followed by batch_edit(helper.py, verifyCmd="pytest -q") PASS clears BOTH;
+            #    and batch_exec with `[BLOCKED:deny]` inside test stdout STILL counts as PASS when header says `1/1 passed`!
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in [
+                    {"type": "USER_INPUT", "step_index": 40, "content": "Fast multi-step edit"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": code_p}}]},
+                    {"type": "GENERIC", "status": "DONE", "content": f"Made 1 replacement in {code_p} starting at line 1 (+1/-1 lines)."},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "mcp_agy-batch_batch_edit", "args": {"edits": [{"path": code_p2}], "verifyCmd": "pytest -q"}}]},
+                    {"type": "GENERIC", "status": "DONE", "content": f"[batch_edit: 1/1 files updated in 14ms]\n[1] OK {code_p2} (1 edit(s), lines +1) | syntax OK\n\n## [verify] (PASS, 18ms)\n2 passed"},
+                    {"type": "PLANNER_RESPONSE", "content": "Verified."},
+                ]:
+                    f.write(json.dumps(row) + "\n")
+            self.assertEqual(call_stop("Fast multi-step edit")["decision"], "allow")
+
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in [
+                    {"type": "USER_INPUT", "step_index": 45, "content": "Test guard stdout"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": code_p}}]},
+                    {"type": "GENERIC", "status": "DONE", "content": f"Made 1 replacement in {code_p} starting at line 1 (+1/-1 lines)."},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [
+                        {"name": "mcp_agy-batch_batch_exec", "args": {"cwd": td, "commands": [{"name": "t", "command": "pytest -q"}]}},
+                        {"name": "read_file", "args": {"Path": os.path.join(td, "nope.txt")}},
+                    ]},
+                    {"type": "GENERIC", "status": "DONE", "content": "[batch_exec: 1/1 passed in 50ms wall-time (parallel=1)]\n\n## [t] (PASS, 49ms)\nassert '[BLOCKED:deny]' in out -> OK"},
+                    {"type": "GENERIC", "status": "ERROR", "content": "Encountered error in tool execution: file not found"},
+                    {"type": "PLANNER_RESPONSE", "content": "Verified."},
+                ]:
+                    f.write(json.dumps(row) + "\n")
+            self.assertEqual(call_stop("Test guard stdout")["decision"], "allow")
+
+            # 6. Passing pytest BEFORE a trailing "last 2-line tweak" edit -> blocked until re-verified!
+            with open(tpf, "w", encoding="utf-8") as f:
+                for row in [
+                    {"type": "USER_INPUT", "step_index": 50, "content": "Polish edge case"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": code_p}}]},
+                    {"type": "GENERIC", "status": "DONE", "content": f"Made 1 replacement in {code_p} starting at line 2 (+1/-1 lines)."},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "pytest -q"}}]},
+                    {"type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n\nCommand output:\n4 passed in 0.12s"},
+                    {"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "edit_file", "args": {"Path": code_p}}]},
+                    {"type": "GENERIC", "status": "DONE", "content": f"Made 1 replacement in {code_p} starting at line 5 (+1/-1 lines)."},
+                    {"type": "PLANNER_RESPONSE", "content": "Tweaked one last line, all done."},
+                ]:
+                    f.write(json.dumps(row) + "\n")
+            self.assertEqual(call_stop("Polish edge case")["decision"], "continue")
+
 
 class TestSafetyAndSessionContext(unittest.TestCase):
     def test_safety_guard_generic_hardened_and_custom_rules(self):
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "killall chrome"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "(killall python3)"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "(rm -rf ~)"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf $(pwd)/tmp_build ~"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf $(mktemp -d) ~/Desktop/*"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'echo "$(killall python3)"'}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "python3 -c 'print(\"$(killall python3)\")'"}}}), {})
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git commit -m $(cat /tmp/msg) --no-verify"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git push $(echo origin) main --force"}}})["decision"], "force_ask")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'bash -c "pkill -f python"'}}})["decision"], "deny")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~"}}})["decision"], "deny")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~/Desktop/"}}})["decision"], "deny")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~/Desktop/*"}}})["decision"], "deny")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "rm -rf ~/Desktop/tmp_sandbox_dir"}}}), {})
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git commit --no-verify -m "skip"'}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git commit -anm "skip hooks"'}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git --no-pager commit --no-verify -m "bypass1"'}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git --git-dir=.git commit -n -m "bypass2"'}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git -C. commit --no-verify -m "bypass3"'}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git -c core.hooksPath=/dev/null commit -m "bypass4"'}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": '(git commit --no-verify -m "bypass5")'}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git push --no-verify origin feat"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git merge --no-verify feat"}}})["decision"], "deny")
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git commit -am "clean nav"'}}}), {})
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git commit -m "--no-verify"'}}}), {})
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": 'git commit --message "-n note"'}}}), {})
+        self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git --no-pager push -f origin main"}}})["decision"], "force_ask")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git push -f origin main"}}})["decision"], "force_ask")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git push --force-with-lease origin main"}}})["decision"], "force_ask")
         self.assertEqual(run_hook("safety_guard.py", {"toolCall": {"args": {"CommandLine": "git add config/prod.env.production"}}})["decision"], "deny")
