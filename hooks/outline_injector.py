@@ -235,9 +235,10 @@ def _collect_memory_block(payload: dict, tail_raw: bytes) -> tuple:
                     ver_tag = f" [mem-ver:{fp}]" if fp else ""
                     return (
                         f"[Post-Compaction Memory Recovery{ver_tag}]\n"
-                        "Context compaction just completed. Never rely on summary memory for exact line numbers, "
-                        "function signatures, or data claims — always re-verify primary source files before asserting or editing. "
-                        "Two-tier persistent memory directories and latest decision docs are restored below:\n\n"
+                        "Context compaction just completed: (1) Focus strictly on the LAST entry in `# User Requests` "
+                        "(images attached to `<CONTEXT_SUMMARY>` are historical artifacts — do NOT re-investigate old screenshots); "
+                        "(2) If the summary already holds completed query results for a pending reply, answer directly without re-running queries; "
+                        "re-verify primary source files via `read_file` before editing code or when exact line numbers/signatures are missing:\n\n"
                         + "\n\n".join(chunks),
                         True,
                     )
