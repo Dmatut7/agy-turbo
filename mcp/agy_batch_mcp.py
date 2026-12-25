@@ -41,7 +41,7 @@ except Exception:
 
 
 SERVER_NAME = "agy-turbo"
-SERVER_VERSION = "1.5.0"
+SERVER_VERSION = "1.6.0"
 ANCHOR_SNAP_WINDOW = 15
 _WRITE_LOCK = threading.Lock()
 _EDIT_LOCK = threading.Lock()
@@ -175,7 +175,7 @@ TOOL_DEFS = [
         "name": "batch_edit",
         "description": (
             "Apply edits across 1-15 files in ONE call (atomic per-file writes + instant syntax check for "
-            ".py/.json/.sh/.js/.mjs). Supports two op modes per edit: "
+            ".py/.json/.sh/.js/.mjs/.go). Supports two op modes per edit: "
             "(1) Exact-match {target, replacement, replaceAll?} for small edits (<10 lines); "
             "(2) Fast line-range {startLine, endLine, anchor, endAnchor?, replacement} for >=10-line blocks so you do NOT "
             "waste tokens/time re-typing old target code (`anchor` on startLine + `endAnchor` on endLine enables safe "
@@ -276,7 +276,7 @@ def run_one_search(idx: int, q: dict, base_cwd: str) -> str:
             if sub == "config" and not any(a in ("--get", "--list", "-l") for a in parts[1:]):
                 return f"## [{idx+1}] git {pattern!r} [BLOCKED]\nOnly read-only `git config --get/--list` is allowed."
             cmd = [GIT_BIN, "-C", target_dir] + parts
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
             lines = (r.stdout or "").splitlines()
             err = (r.stderr or "").strip()
             ms = (time.perf_counter() - t0) * 1000
@@ -292,7 +292,7 @@ def run_one_search(idx: int, q: dict, base_cwd: str) -> str:
                 cmd = [RG_BIN, "--files", "--hidden", "--glob", "!.git/*", "--glob", pattern, target_dir]
             else:
                 cmd = ["find", target_dir, "-name", pattern]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
             lines = [os.path.relpath(l, base_cwd) if l.startswith(base_cwd) else l for l in (r.stdout or "").splitlines()]
             lines.sort()
             ms = (time.perf_counter() - t0) * 1000
@@ -328,7 +328,7 @@ def run_one_search(idx: int, q: dict, base_cwd: str) -> str:
                 cmd.extend(["--include", file_glob])
             cmd.extend(["--", pattern, target_dir])
 
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         ms = (time.perf_counter() - t0) * 1000
         if r.returncode == 2:
             return f"## [{idx+1}] {qtype} `{pattern}` [ERROR, {ms:.0f}ms]\n{(r.stderr or '').strip()}"
@@ -393,6 +393,7 @@ def run_one_exec(idx: int, item: dict, default_cwd: str):
         proc = subprocess.Popen(
             [SHELL_BIN, "-c", cmd],
             cwd=cmd_cwd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -421,7 +422,11 @@ def run_one_exec(idx: int, item: dict, default_cwd: str):
                 proc.communicate(timeout=2)
             except Exception:
                 pass
-        return (False, f"## [{name}] [TIMEOUT {timeout_sec}s; process group cleaned]\nCommand: {cmd}")
+        return (
+            False,
+            f"## [{name}] [TIMEOUT {timeout_sec}s; process group cleaned]\nCommand: {cmd}\n"
+            "Note: Do NOT retry slow suites/E2E/servers in synchronous batch_exec — use native run_command (background) instead.",
+        )
     except Exception as e:
         return (False, f"## [{name}] [ERROR]\n{e}")
 
@@ -481,22 +486,104 @@ def _infer_verify_cwd(edits: list) -> str:
     return ""
 
 
-def _resolve_anchor_line(lines: list, total: int, req_line: int, needle: str, allow_snap: bool):
-    """Resolve 1-based anchor line; only auto-snaps when allow_snap=True and needle is unique within +-ANCHOR_SNAP_WINDOW."""
-    if 1 <= req_line <= total and needle in lines[req_line - 1].rstrip("\r\n"):
+def _parse_anchor_sublines(raw_needle: str) -> tuple:
+    """Split single/multi-line anchor preserving indentation on non-empty lines."""
+    cleaned = (raw_needle or "").strip("\r\n")
+    parts = [ln.rstrip("\r") for ln in cleaned.split("\n")]
+    while parts and not parts[0].strip():
+        parts.pop(0)
+    while parts and not parts[-1].strip():
+        parts.pop()
+    has_indent = any(len(ln) != len(ln.lstrip(" \t")) for ln in parts if ln.strip())
+    return parts, has_indent
+
+
+def _match_anchor_at(
+    lines: list, total: int, line_no: int, sub_lines: list, is_end: bool, preserve_indent: bool
+) -> bool:
+    k = len(sub_lines)
+    start_idx = (line_no - k) if is_end else (line_no - 1)
+    if start_idx < 0 or start_idx + k > total:
+        return False
+    for j, pat in enumerate(sub_lines):
+        hay = lines[start_idx + j].rstrip("\r\n")
+        pat_core = pat.lstrip(" \t")
+        if not pat_core:
+            if hay.strip():
+                return False
+            continue
+        if preserve_indent and len(pat) != len(pat_core):
+            pat_indent = pat[: len(pat) - len(pat_core)]
+            hay_core = hay.lstrip(" \t")
+            hay_indent = hay[: len(hay) - len(hay_core)]
+            if hay_indent != pat_indent or pat_core not in hay_core:
+                return False
+        else:
+            if pat_core.strip() not in hay:
+                return False
+    return True
+
+
+def _resolve_anchor_line(
+    lines: list,
+    total: int,
+    req_line: int,
+    raw_needle: str,
+    allow_snap: bool,
+    is_end: bool = False,
+    min_line: int = 1,
+    expected_line: int = None,
+    min_resolved_line: int = 1,
+):
+    """Resolve 1-based anchor line (supports multi-line anchors, exact-indent narrowing, and drift-aligned endAnchor)."""
+    sub_lines, has_indent = _parse_anchor_sublines(raw_needle)
+    if not sub_lines:
+        return None, False, []
+
+    target_line = expected_line if expected_line is not None else req_line
+    min_valid = max(1, min_line + (len(sub_lines) - 1 if is_end else 0), min_resolved_line)
+    exact_eligible = (
+        req_line >= min_valid
+        and 1 <= req_line <= total
+        and (expected_line is None or expected_line == req_line)
+    )
+
+    if exact_eligible and _match_anchor_at(lines, total, req_line, sub_lines, is_end, preserve_indent=has_indent):
         return req_line, False, []
 
-    lo = max(1, req_line - ANCHOR_SNAP_WINDOW)
-    hi = min(total, req_line + ANCHOR_SNAP_WINDOW)
-    near = [c for c in range(lo, hi + 1) if needle in lines[c - 1].rstrip("\r\n")]
-    if allow_snap and len(near) == 1:
-        return near[0], True, []
-    if near:
-        return None, False, near[:8]
+    lo = max(min_valid, min(req_line, target_line) - ANCHOR_SNAP_WINDOW)
+    hi = min(total, max(req_line, target_line) + ANCHOR_SNAP_WINDOW)
+    near_stripped = (
+        [c for c in range(lo, hi + 1) if _match_anchor_at(lines, total, c, sub_lines, is_end, preserve_indent=False)]
+        if lo <= hi
+        else []
+    )
+    near = near_stripped
+    if has_indent and near_stripped:
+        near_indented = [
+            c for c in near_stripped if _match_anchor_at(lines, total, c, sub_lines, is_end, preserve_indent=True)
+        ]
+        if near_indented:
+            near = near_indented
+        elif exact_eligible and req_line in near_stripped:
+            return req_line, False, []
+
+    if allow_snap:
+        if len(near) == 1:
+            return near[0], (near[0] != req_line), []
+        if is_end and len(near) > 1:
+            ranked = sorted(near, key=lambda c: (abs(c - target_line), c))
+            d0 = abs(ranked[0] - target_line)
+            d1 = abs(ranked[1] - target_line)
+            if d0 <= 2 and (d1 - d0) >= 2 and abs(ranked[1] - ranked[0]) >= 3:
+                return ranked[0], (ranked[0] != req_line), []
+
+    if near_stripped:
+        return None, False, near_stripped[:8]
 
     all_hits = []
     for c in range(1, total + 1):
-        if needle in lines[c - 1].rstrip("\r\n"):
+        if _match_anchor_at(lines, total, c, sub_lines, is_end, preserve_indent=False):
             all_hits.append(c)
             if len(all_hits) >= 8:
                 break
@@ -578,10 +665,17 @@ def _apply_file_ops(orig: str, ops: list):
         total = len(lines)
         resolved_ops = []
         for op_i, s_ln, e_ln, anchor, end_anchor, rep in range_ops:
+            s_sublines, _ = _parse_anchor_sublines(anchor)
+            k_s = max(1, len(s_sublines))
             has_end_anchor = isinstance(end_anchor, str) and bool(end_anchor.strip())
-            is_single_line = s_ln == e_ln
+            is_single_line = (s_ln == e_ln) and (k_s == 1)
             can_snap_start = has_end_anchor or is_single_line
 
+            if not has_end_anchor and (e_ln - s_ln + 1) < k_s:
+                errors.append(
+                    f"op#{op_i}: multi-line anchor spans {k_s} lines, exceeding startLine..endLine ({s_ln}..{e_ln})"
+                )
+                continue
             if not has_end_anchor and e_ln > total:
                 errors.append(f"op#{op_i}: endLine {e_ln} exceeds file length ({total} lines)")
                 continue
@@ -589,7 +683,9 @@ def _apply_file_ops(orig: str, ops: list):
                 errors.append(f"op#{op_i}: startLine {s_ln} exceeds file length ({total} lines)")
                 continue
 
-            res_s, snapped_s, hint_s = _resolve_anchor_line(lines, total, s_ln, anchor.strip(), allow_snap=can_snap_start)
+            res_s, snapped_s, hint_s = _resolve_anchor_line(
+                lines, total, s_ln, anchor, allow_snap=can_snap_start, is_end=False, min_line=1
+            )
             if res_s is None:
                 actual_s = lines[s_ln - 1].rstrip("\r\n") if 1 <= s_ln <= total else "<EOF>"
                 hint = f" (found at line(s) {hint_s})" if hint_s else ""
@@ -599,7 +695,18 @@ def _apply_file_ops(orig: str, ops: list):
                 continue
 
             if has_end_anchor:
-                res_e, snapped_e, hint_e = _resolve_anchor_line(lines, total, e_ln, end_anchor.strip(), allow_snap=True)
+                expected_e = e_ln + (res_s - s_ln)
+                res_e, snapped_e, hint_e = _resolve_anchor_line(
+                    lines,
+                    total,
+                    e_ln,
+                    end_anchor,
+                    allow_snap=True,
+                    is_end=True,
+                    min_line=res_s,
+                    expected_line=expected_e,
+                    min_resolved_line=res_s + k_s - 1,
+                )
                 if res_e is None:
                     actual_e = lines[e_ln - 1].rstrip("\r\n") if 1 <= e_ln <= total else "<EOF>"
                     hint = f" (found at line(s) {hint_e})" if hint_e else ""
@@ -751,21 +858,27 @@ def handle_batch_edit(args: dict) -> str:
 # --------------------------------------------------------------------------
 
 def write_message(msg: dict, use_content_length: bool) -> None:
-    raw = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = json.dumps(msg, ensure_ascii=False, separators=(",", ":")).encode("utf-8", errors="replace")
     out = sys.stdout.buffer
     with _WRITE_LOCK:
-        if use_content_length:
-            header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
-            out.write(header + raw)
-        else:
-            out.write(raw + b"\n")
-        out.flush()
+        try:
+            if use_content_length:
+                header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+                out.write(header + raw)
+            else:
+                out.write(raw + b"\n")
+            out.flush()
+        except (BrokenPipeError, OSError):
+            pass
 
 
 def read_message(buf_in):
     """Return (parsed_dict, use_content_length) or (None, False) on EOF."""
     while True:
-        line = buf_in.readline()
+        try:
+            line = buf_in.readline()
+        except OSError:
+            return None, False
         if not line:
             return None, False
         stripped = line.strip()
@@ -780,8 +893,8 @@ def read_message(buf_in):
             body = buf_in.read(length)
             if not body:
                 return None, True
-            return json.loads(body.decode("utf-8")), True
-        return json.loads(stripped.decode("utf-8")), False
+            return json.loads(body.decode("utf-8", errors="replace")), True
+        return json.loads(stripped.decode("utf-8", errors="replace")), False
 
 
 def dispatch(req: dict):
@@ -867,6 +980,8 @@ def _handle_and_reply(req: dict, use_cl: bool) -> None:
 
 
 def main() -> None:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
     buf_in = sys.stdin.buffer
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         while True:

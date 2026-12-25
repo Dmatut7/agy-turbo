@@ -3,8 +3,8 @@
 - Physically widen narrow code reads up to 800 lines / 36 KB raw (<=800L files) or 500 lines / 24 KB (>800L files).
 - 20-minute widen cooldown so spot-checks on recently widened files stay compact (with inverted StartLine>EndLine fix).
 - Deduplicate & prevent overlapping ranges across parallel read_file calls in the same 10s batch (atomic flock).
-- Deduplicate cross-turn unchanged re-reads (>=60 lines or >=3 KB) within the same non-compacted session (30m TTL,
-  covering both code and .md/.txt/.json/.yaml/.toml docs; auto-clears on file mtime/size change or CHECKPOINT).
+- Deduplicate cross-turn unchanged re-reads strictly on large prose docs (.md/.txt >=180L, >=120L/16KB window;
+  never blocks cross-turn code/config re-verification; auto-clears on file mtime/size change or CHECKPOINT).
 - Queue one-shot full-file symbol outlines for >800-line files (shared symbol_index.py).
 """
 
@@ -31,6 +31,7 @@ CODE_EXTS = {
 DOC_DEDUP_EXTS = {
     ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sql", ".xml",
 }
+PROSE_DOC_DEDUP_EXTS = {".md", ".txt"}
 DEDUP_EXTS = CODE_EXTS | DOC_DEDUP_EXTS
 
 MAX_LINES = 800
@@ -46,9 +47,15 @@ BATCH_WINDOW_SEC = 10.0
 WIDEN_COOLDOWN_SEC = 1200.0
 WIDEN_SIZE_RESET_DELTA = 4096
 SESSION_DEDUP_TTL_SEC = 1800.0
-CROSS_TURN_DEDUP_MIN_LINES = 60
-CROSS_TURN_DEDUP_MIN_BYTES = 3072
+CROSS_TURN_DOC_MIN_FILE_LINES = 180
+CROSS_TURN_DEDUP_MIN_LINES = 120
+CROSS_TURN_DEDUP_MIN_BYTES = 16384
 CKPT_TAIL_SCAN_BYTES = 512 * 1024
+
+
+def _safe_print_json(obj: dict) -> None:
+    txt = json.dumps(obj, ensure_ascii=False)
+    sys.stdout.write(txt.encode("utf-8", errors="replace").decode("utf-8") + "\n")
 
 
 def parse_int(val):
@@ -279,16 +286,16 @@ def handle_post_tool_use(payload: dict) -> None:
     kind = entry.get("kind") or "batch"
     if kind == "session":
         msg = (
-            f"[read-dedup] Unchanged file re-read skipped: {fname} lines {req_s}-{req_e} "
+            f"[read-dedup] Unchanged large doc re-read skipped: {fname} lines {req_s}-{req_e} "
             f"(file mtime/size unchanged; already covered in lines {cov_s}-{cov_e} earlier in this non-compacted session). "
-            "Reuse the copy already in context, or request a narrow <60-line window if you need exact line verification."
+            "Reuse the copy already in context, or request a narrow <120-line window if you need exact section verification."
         )
     else:
         msg = (
             f"[read-dedup] Duplicate same-batch read skipped: {fname} lines {req_s}-{req_e} "
             f"are already included in lines {cov_s}-{cov_e} returned by your parallel read_file call in this turn."
         )
-    print(json.dumps({"overwriteResult": msg}, ensure_ascii=False))
+    _safe_print_json({"overwriteResult": msg})
 
 
 def maybe_queue_outline(path: str, ext: str, src: str, total_lines: int, payload: dict) -> None:
@@ -470,13 +477,14 @@ def handle_pre_tool_use(payload: dict) -> None:
                     fentry = data["files"].get(file_key) or {"ts": now, "ranges": []}
                     existing = merge_ranges(fentry.get("ranges") or [])
 
-                    sentry = data["session_reads"].get(file_key)
-                    session_hit = None
-                    if (
-                        isinstance(sentry, dict)
-                        and not existing
+                    allow_cross_turn_dedup = (
+                        ext in PROSE_DOC_DEDUP_EXTS
+                        and total_lines >= CROSS_TURN_DOC_MIN_FILE_LINES
                         and (req_span >= CROSS_TURN_DEDUP_MIN_LINES or req_bytes >= CROSS_TURN_DEDUP_MIN_BYTES)
-                    ):
+                    )
+                    sentry = data["session_reads"].get(file_key) if allow_cross_turn_dedup else None
+                    session_hit = None
+                    if isinstance(sentry, dict) and not existing:
                         ckpt_id = latest_checkpoint_id(tp)
                         if ckpt_id and ckpt_id != data.get("last_ckpt", ""):
                             data["session_reads"] = {}
@@ -526,12 +534,13 @@ def handle_pre_tool_use(payload: dict) -> None:
                                 "ts": now,
                                 "ranges": merge_ranges(existing),
                             }
-                            s_ranges = list((data["session_reads"].get(file_key) or {}).get("ranges") or [])
-                            s_ranges.append([cov_or_range[0], cov_or_range[1]])
-                            data["session_reads"][file_key] = {
-                                "ts": now,
-                                "ranges": merge_ranges(s_ranges),
-                            }
+                            if ext in PROSE_DOC_DEDUP_EXTS and total_lines >= CROSS_TURN_DOC_MIN_FILE_LINES:
+                                s_ranges = list((data["session_reads"].get(file_key) or {}).get("ranges") or [])
+                                s_ranges.append([cov_or_range[0], cov_or_range[1]])
+                                data["session_reads"][file_key] = {
+                                    "ts": now,
+                                    "ranges": merge_ranges(s_ranges),
+                                }
                             if is_code and not skip_widen and (action == "overwrite" or not has_explicit_range):
                                 data["widened"][real_path] = {"ts": now, "size": st.st_size}
                     save_batch_state(cache_path, data)
@@ -543,16 +552,14 @@ def handle_pre_tool_use(payload: dict) -> None:
         action, cov_or_range, out_range = plan_with_existing([])
 
     if action in ("dedup", "overwrite") and out_range:
-        print(
-            json.dumps(
-                {
-                    "decision": "allow",
-                    "overwrite": {
-                        start_key: out_range[0],
-                        end_key: out_range[1],
-                    },
-                }
-            )
+        _safe_print_json(
+            {
+                "decision": "allow",
+                "overwrite": {
+                    start_key: out_range[0],
+                    end_key: out_range[1],
+                },
+            }
         )
         return
 

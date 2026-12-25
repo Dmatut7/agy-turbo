@@ -139,7 +139,8 @@ def main() -> None:
             }
         ]
     }
-    print(json.dumps(out, ensure_ascii=False))
+    txt = json.dumps(out, ensure_ascii=False)
+    sys.stdout.write(txt.encode("utf-8", errors="replace").decode("utf-8") + "\n")
 
 
 if __name__ == "__main__":

@@ -102,7 +102,7 @@ def check_syntax(path: str):
         if not bash:
             return None
         try:
-            r = subprocess.run([bash, "-n", path], capture_output=True, text=True, timeout=3)
+            r = subprocess.run([bash, "-n", path], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=3)
             if r.returncode != 0:
                 err = (r.stderr or r.stdout or "").strip().splitlines()
                 return "Bash syntax error: " + " | ".join(err[:3])
@@ -115,7 +115,7 @@ def check_syntax(path: str):
         if not node:
             return None
         try:
-            r = subprocess.run([node, "--check", path], capture_output=True, text=True, timeout=4)
+            r = subprocess.run([node, "--check", path], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=4)
             if r.returncode != 0:
                 err = (r.stderr or r.stdout or "").strip().splitlines()
                 return "JS syntax error: " + " | ".join(err[:4])
@@ -130,6 +130,7 @@ def check_syntax(path: str):
         try:
             r = subprocess.run(
                 [gofmt, "-e", path],
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,

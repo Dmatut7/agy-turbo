@@ -64,7 +64,7 @@ class TestMCPServer(unittest.TestCase):
     def test_initialize_and_tools_list(self):
         init = self.rpc("initialize", {"protocolVersion": "2024-11-05"})
         self.assertEqual(init["result"]["serverInfo"]["name"], "agy-turbo")
-        self.assertEqual(init["result"]["serverInfo"]["version"], "1.5.0")
+        self.assertEqual(init["result"]["serverInfo"]["version"], "1.6.0")
         names = [t["name"] for t in self.rpc("tools/list")["result"]["tools"]]
         self.assertEqual(names, ["batch_search", "batch_exec", "batch_edit"])
 
@@ -282,6 +282,165 @@ class TestMCPServer(unittest.TestCase):
             with open(fp, "r", encoding="utf-8") as f:
                 self.assertEqual(f.read(), "a = 10\nb = 2\nc = 30\n")
 
+    def test_v160_multiline_indented_drift_anchors_and_stdin_isolation(self):
+        with tempfile.TemporaryDirectory(prefix="agy_turbo_v160_") as td:
+            # 1. stdin=DEVNULL isolation: child reading sys.stdin gets immediate EOF (0 bytes) and heredocs still work
+            exec_res = self.rpc("tools/call", {
+                "name": "batch_exec",
+                "arguments": {
+                    "cwd": td,
+                    "commands": [
+                        {"name": "stdin_eof", "command": f"{sys.executable} -c 'import sys; print(\"STDIN_BYTES=\" + str(len(sys.stdin.read())))'"},
+                        {"name": "heredoc_ok", "command": f"{sys.executable} - <<'PY'\nprint('HEREDOC_OK')\nPY"},
+                    ],
+                },
+            })
+            exec_txt = exec_res["result"]["content"][0]["text"]
+            self.assertIn("STDIN_BYTES=0", exec_txt)
+            self.assertIn("HEREDOC_OK", exec_txt)
+
+            # 2. Multi-line anchor + multi-line endAnchor + indentation/drift endAnchor disambiguation
+            fp = os.path.join(td, "worker.py")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write(
+                    "import dataclasses\n\n"
+                    "@dataclasses.dataclass\n"
+                    "class SessionSummary:\n"
+                    "    total: int = 0\n"
+                    "    closed: bool = False\n\n"
+                    "def check_ready(flag: int) -> bool:\n"
+                    "    if flag < 0:\n"
+                    "        return False\n"
+                    "    for step in range(3):\n"
+                    "        if step == flag:\n"
+                    "            return True\n"
+                    "    if flag == 0:\n"
+                    "        return False\n\n"
+                    "    # trailing check\n"
+                    "    if flag > 99:\n"
+                    "        return False\n"
+                    "    return True\n"
+                )
+            res_ml = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp,
+                        "replacements": [
+                            {
+                                "startLine": 3,
+                                "endLine": 6,
+                                "anchor": "@dataclasses.dataclass\nclass SessionSummary:",
+                                "endAnchor": "    total: int = 0\n    closed: bool = False",
+                                "replacement": "@dataclasses.dataclass\nclass SessionSummary:\n    total: int = 1\n    closed: bool = True",
+                            },
+                            {
+                                # Off-by-1 endLine=16 (blank line after line 15 `        return False`), multiple `return False` at [10, 15, 19]
+                                "startLine": 8,
+                                "endLine": 16,
+                                "anchor": "def check_ready(",
+                                "endAnchor": "        return False",
+                                "replacement": "def check_ready(flag: int) -> bool:\n    if flag <= 0:\n        return False",
+                            },
+                        ],
+                    }],
+                },
+            })
+            ml_txt = res_ml["result"]["content"][0]["text"]
+            self.assertIn("1/1 files updated", ml_txt, ml_txt)
+            self.assertIn("[snapped L16->15]", ml_txt, ml_txt)
+            self.assertIn("syntax OK", ml_txt, ml_txt)
+            with open(fp, "r", encoding="utf-8") as fh:
+                updated = fh.read()
+            self.assertIn("total: int = 1", updated)
+            self.assertIn("if flag <= 0:", updated)
+            self.assertIn("if flag > 99:", updated)
+
+            # 3. Adjacent identical unindented closing braces STILL fail closed when ambiguous (never corrupts nested blocks)
+            fp_brace = os.path.join(td, "nested.js")
+            with open(fp_brace, "w", encoding="utf-8") as f:
+                f.write("function demo() {\n  if (a) {\n    if (b) {\n      work();\n}\n}\n}\n")
+            res_brace = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp_brace,
+                        "startLine": 2,
+                        "endLine": 6,
+                        "anchor": "function demo()",
+                        "endAnchor": "}",
+                        "replacement": "function demo() {}",
+                    }],
+                },
+            })
+            self.assertIn("FAIL", res_brace["result"]["content"][0]["text"])
+
+            # 4. Exact-indent narrowing: 4-space endAnchor NEVER gets fooled by inner 16-space substring line
+            fp_ind = os.path.join(td, "indent_guard.py")
+            with open(fp_ind, "w", encoding="utf-8") as f:
+                f.write(
+                    "def outer(flag):\n"
+                    "    if flag:\n"
+                    "        if True:\n"
+                    "            if True:\n"
+                    "                return False\n"
+                    "    work = 1\n"
+                    "    work += 2\n"
+                    "    work += 3\n"
+                    "    return False\n"
+                )
+            res_ind = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp_ind,
+                        "startLine": 1,
+                        "endLine": 6,
+                        "anchor": "def outer(",
+                        "endAnchor": "    return False",
+                        "replacement": "def outer(flag):\n    return bool(flag)",
+                    }],
+                },
+            })
+            self.assertIn("[snapped L6->9]", res_ind["result"]["content"][0]["text"])
+            with open(fp_ind, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "def outer(flag):\n    return bool(flag)\n")
+
+            # 5. Multi-line anchor span guard: startLine==endLine without endAnchor rejects 2-line anchor;
+            #    and endAnchor=")" ignores ")" on line 1 of a 2-line anchor
+            fp_span = os.path.join(td, "span_guard.py")
+            with open(fp_span, "w", encoding="utf-8") as f:
+                f.write("@dec\ndef build(a: int):\n    return (\n        a + 1\n    )\n")
+            res_short = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp_span,
+                        "startLine": 1,
+                        "endLine": 1,
+                        "anchor": "@dec\ndef build(",
+                        "replacement": "def build(a: int): return a",
+                    }],
+                },
+            })
+            self.assertIn("multi-line anchor spans 2 lines", res_short["result"]["content"][0]["text"])
+            res_paren = self.rpc("tools/call", {
+                "name": "batch_edit",
+                "arguments": {
+                    "edits": [{
+                        "path": fp_span,
+                        "startLine": 2,
+                        "endLine": 5,
+                        "anchor": "def build(a: int):\n    return (",
+                        "endAnchor": ")",
+                        "replacement": "def build(a: int):\n    return a + 2",
+                    }],
+                },
+            })
+            self.assertIn("1/1 files updated", res_paren["result"]["content"][0]["text"])
+            with open(fp_span, "r", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "@dec\ndef build(a: int):\n    return a + 2\n")
+
 
 class TestReadExpanderAndOutline(unittest.TestCase):
     def test_concurrent_same_batch_dedup_and_non_overlapping_large_file(self):
@@ -394,11 +553,27 @@ class TestReadExpanderAndOutline(unittest.TestCase):
             with open(cache_p, "w", encoding="utf-8") as fh:
                 json.dump(st, fh)
 
-            # 2. Cross-turn repeat of >=60 lines on unchanged .md is deduped cleanly
+            # 2. Cross-turn repeat of >=120 lines on unchanged >=180L .md doc is deduped cleanly
             pre2 = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "d2", "name": "read_file", "args": {"Path": doc, "StartLine": 10, "EndLine": 180}}})
             self.assertEqual(pre2["overwrite"], {"StartLine": 10, "EndLine": 10})
             post2 = run_hook("read_expander.py", {"hookEventName": "PostToolUse", "artifactDirectoryPath": art, "toolCall": {"id": "d2", "name": "read_file"}})
-            self.assertIn("Unchanged file re-read skipped", post2.get("overwriteResult", ""))
+            self.assertIn("Unchanged large doc re-read skipped", post2.get("overwriteResult", ""))
+
+            # 2b. Source code (.py) cross-turn re-read is NEVER blocked (eliminates 61.5% slice-retry backfire & supports verification)
+            code_fp = os.path.join(td, "verify_me.py")
+            with open(code_fp, "w", encoding="utf-8") as f:
+                for i in range(1, 221):
+                    f.write(f"def helper_{i}(): return {i}\n")
+            pre_c1 = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "c_t1", "name": "read_file", "args": {"Path": code_fp, "StartLine": 1, "EndLine": 220}}})
+            self.assertEqual(pre_c1, {})
+            with open(cache_p, "r", encoding="utf-8") as fh:
+                st_c = json.load(fh)
+            for v in st_c.get("files", {}).values():
+                v["ts"] -= 60
+            with open(cache_p, "w", encoding="utf-8") as fh:
+                json.dump(st_c, fh)
+            pre_c2 = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "c_t2", "name": "read_file", "args": {"Path": code_fp, "StartLine": 1, "EndLine": 220}}})
+            self.assertEqual(pre_c2, {})
 
             # 3. Narrow <60-line (<3KB) spot-check is allowed freely (zero friction before edits)
             pre_small = run_hook("read_expander.py", {"hookEventName": "PreToolUse", "artifactDirectoryPath": art, "transcriptPath": tp, "toolCall": {"id": "d3", "name": "read_file", "args": {"Path": doc, "StartLine": 20, "EndLine": 50}}})
@@ -643,6 +818,16 @@ class TestSafetyAndSessionContext(unittest.TestCase):
                     }) + "\n")
             prog_w = run_hook("outline_injector.py", {"artifactDirectoryPath": art, "workspacePaths": [repo], "transcriptPath": tp_worker, "invocationNum": 4}, env_extra=env_mem)
             self.assertEqual(prog_w, {})
+
+            # 6. Pre-existing long-lived window on a repo WITHOUT MEMORY.md yet receives exact directory hint on turn-0 / compaction
+            repo_fresh = os.path.join(td, "legacy_open_repo")
+            os.makedirs(repo_fresh)
+            art_legacy = os.path.join(td, "art_legacy")
+            os.makedirs(art_legacy)
+            legacy_sync = run_hook("outline_injector.py", {"artifactDirectoryPath": art_legacy, "workspacePaths": [repo_fresh], "invocationNum": 0}, env_extra=env_mem)
+            legacy_txt = legacy_sync["injectSteps"][0]["systemMessage"]["systemMessage"]
+            self.assertIn("two-tier memory directory:", legacy_txt)
+            self.assertIn("legacy_open_repo-", legacy_txt)
 
 
 class TestOpenSourcePrivacyAudit(unittest.TestCase):

@@ -179,7 +179,12 @@ def _silent_progress_summary(raw: bytes) -> tuple:
     return True, " · ".join(parts)
 
 
-def _assemble_memory_chunks(roots: list, include_decision_docs: bool) -> list:
+def _safe_print_json(obj: dict) -> None:
+    txt = json.dumps(obj, ensure_ascii=False)
+    sys.stdout.write(txt.encode("utf-8", errors="replace").decode("utf-8") + "\n")
+
+
+def _assemble_memory_chunks(roots: list, include_decision_docs: bool, include_missing_hint: bool = True) -> list:
     chunks = []
     used = 0
     gblock = collect_global_memory_block(include_missing_hint=False)
@@ -193,7 +198,7 @@ def _assemble_memory_chunks(roots: list, include_decision_docs: bool) -> list:
             break
         block = collect_project_memory_text(
             root,
-            include_missing_hint=False,
+            include_missing_hint=include_missing_hint,
             include_decision_docs=include_decision_docs,
             max_chars=rem,
         )
@@ -225,13 +230,14 @@ def _collect_memory_block(payload: dict, tail_raw: bytes) -> tuple:
                 _save_json(state_path, {"last_ckpt": ckpt_id})
                 if fp and sync_path:
                     _save_json(sync_path, {"fp": fp})
-                chunks = _assemble_memory_chunks(roots, include_decision_docs=True)
+                chunks = _assemble_memory_chunks(roots, include_decision_docs=True, include_missing_hint=True)
                 if chunks:
                     ver_tag = f" [mem-ver:{fp}]" if fp else ""
                     return (
                         f"[Post-Compaction Memory Recovery{ver_tag}]\n"
-                        "Context compaction just completed. Two-tier persistent memory directories "
-                        "and latest decision docs have been restored below. Main & subagents: `read_file` relevant topic `.md` files before editing:\n\n"
+                        "Context compaction just completed. Never rely on summary memory for exact line numbers, "
+                        "function signatures, or data claims — always re-verify primary source files before asserting or editing. "
+                        "Two-tier persistent memory directories and latest decision docs are restored below:\n\n"
                         + "\n\n".join(chunks),
                         True,
                     )
@@ -372,7 +378,7 @@ def main() -> None:
         "injectSteps": [{"systemMessage": sm}],
         "terminationBehavior": "",
     }
-    print(json.dumps(out, ensure_ascii=False))
+    _safe_print_json(out)
 
 
 if __name__ == "__main__":

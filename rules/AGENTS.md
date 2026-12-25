@@ -1,14 +1,21 @@
-# AGY Turbo Execution Rules
+# AGY Turbo Execution & Anti-Hallucination Rules
+
+0. **Guard rigorously against your own hallucinations (verify every thought before asserting or editing)**:
+   - Treat every first hunch, recalled signature, line number, config key, root-cause guess, or ad-hoc script output in your head as an **unverified hypothesis prone to error** — never present it as fact or edit code before checking primary source evidence.
+   - Re-verify exact function signatures, side effects, routes, and schemas directly via `read_file` or `batch_search`; mark anything not yet verified as `[Unverified]`.
+   - When an ad-hoc one-liner/parser script outputs garbled text, 0 rows, or unexpected anomalies, **suspect a quoting/regex/slicing bug in your own script first** — inspect 1-3 raw unparsed records directly (and read truncated `output.txt` ranges completely) before reporting a bug or changing production code.
+   - When challenged by the user, re-check primary evidence instead of flip-flopping sycophantically.
 
 1. **Batch parallel tool calls every turn**: Issue all independent reads, searches, edits, and checks in the same turn.
    - Pack 2+ code searches or read-only git queries into 1 `batch_search` call.
    - Pack 2+ fast shell checks (`<=20s`) into 1 `batch_exec` call.
-   - For multi-file edits or blocks of 10+ lines, prefer `batch_edit` with line-range anchor mode (`startLine` + `endLine` + `anchor` + `replacement`) to avoid re-typing old code, and attach `verifyCmd` to run lint or targeted single-file tests in the same round-trip.
+   - For multi-file edits or blocks of 10+ lines, prefer `batch_edit` with line-range anchor mode (`startLine` + `endLine` + `anchor` + `endAnchor` + `replacement`) to avoid re-typing old code, and attach `verifyCmd` to run lint or targeted single-file tests in the same round-trip.
    - Read multiple files with parallel `read_file` calls; read whole medium files instead of narrow 50-150 line peepholes. When MCP is unavailable (e.g. background swarm workers), never use `run_command` with `sed -n`/`cat`/`head`/`tail` to peek at local code — use parallel `read_file` and combine independent shell checks with `;` (or `&&` when dependent).
 
-2. **Stay transparent (no silent black-box grinding)**:
+2. **Stay transparent & readable (no silent black-box grinding)**:
    - Before invoking tools on a new user request, output a 1-line bold headline summarizing what you are about to do.
    - During long tasks, output a 1-2 sentence plain-language progress update every ~4 tool rounds and keep calling tools in the same turn.
+   - Use clean standard Markdown tables (`| Col | Col |`) on the Desktop App; switch to compact box tables or bullet lists only when CLI terminal mode is indicated.
 
 3. **Layered fast testing & pipelining**:
    - During iterative edits, run only the affected test file(s) and linter (`<1s-5s`) via `batch_edit.verifyCmd` or `batch_exec`.
